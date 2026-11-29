@@ -12,7 +12,9 @@ import { useApi } from '../../lib/useApi';
 import { AccountsTable } from './AccountsTable';
 import { KpiTiles } from './KpiTiles';
 import { PeriodPicker } from './PeriodPicker';
+import { assignSlots } from '../../lib/colors';
 import { PositionsCard } from './PositionsCard';
+import { SharesCards } from './SharesCards';
 import { resolvePeriod, type Period, type Preset } from './period';
 import { ValueChart } from './ValueChart';
 
@@ -58,6 +60,10 @@ export function Dashboard() {
     [currency, range.start, range.end, version],
     { onError },
   );
+
+  // Asset colours: own namespace, so they never take an account colour.
+  const positionKeys = summaryQ.data?.positions.map((p) => p.currency).join(',') ?? '';
+  const assetSlots = useMemo(() => (positionKeys ? assignSlots(positionKeys.split(','), 'assets') : {}), [positionKeys]);
 
   // Put the fresh (polled) summary into the last point of the chart.
   const history = useMemo(() => {
@@ -136,6 +142,14 @@ export function Dashboard() {
             currency={currency}
             dark={theme === 'dark'}
           />
+          <SharesCards
+            summary={summaryQ.data}
+            currency={currency}
+            accountSlots={slots}
+            assetSlots={assetSlots}
+            dark={theme === 'dark'}
+            dim={summaryQ.loading && !!summaryQ.data}
+          />
           <PositionsCard
             positions={summaryQ.data?.positions}
             prices={pricesQ.data}
@@ -143,6 +157,8 @@ export function Dashboard() {
             on={summaryQ.data?.on}
             live={live}
             dim={summaryQ.loading && !!summaryQ.data}
+            assetSlots={assetSlots}
+            dark={theme === 'dark'}
           />
         </>
       )}

@@ -11,35 +11,49 @@ export function seriesColors(dark: boolean): string[] {
   return dark ? SERIES_DARK : SERIES_LIGHT;
 }
 
-// Colour follows the entity, not its rank: every account keeps its slot
-// across sessions and after other accounts are deleted.
-const KEY = 'invest.colorSlots';
+// Colour follows the entity, not its rank: every account (and every asset) keeps
+// its slot across sessions. Accounts and assets are separate namespaces, so an
+// asset never takes an account's colour slot away.
+type Namespace = 'accounts' | 'assets';
+const KEYS: Record<Namespace, string> = { accounts: 'invest.colorSlots', assets: 'invest.colorSlots.assets' };
 
-function load(): Record<string, number> {
+function load(ns: Namespace): Record<string, number> {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(KEYS[ns]);
     return raw ? (JSON.parse(raw) as Record<string, number>) : {};
   } catch {
     return {};
   }
 }
 
-let slots: Record<string, number> = load();
+const slotsByNs: Record<Namespace, Record<string, number>> = { accounts: load('accounts'), assets: load('assets') };
 
-/** Returns slot index (0..7) for each id, or -1 when all 8 slots are taken. */
-export function assignSlots(ids: string[]): Record<string, number> {
+/**
+ * Returns slot index (0..7) for each id, or -1 when all 8 slots are taken.
+ * Accounts: slots of deleted accounts are freed at once. Assets: a slot is freed only
+ * when a new asset needs one, so an asset keeps its colour when it is absent on
+ * some date (for example, sold and bought again).
+ */
+export function assignSlots(ids: string[], ns: Namespace = 'accounts'): Record<string, number> {
+  const slots = slotsByNs[ns];
   let changed = false;
   const live = new Set(ids);
-  // Free slots of accounts that no longer exist.
-  for (const id of Object.keys(slots)) {
-    if (!live.has(id)) {
-      delete slots[id];
-      changed = true;
+  const freeDead = () => {
+    for (const id of Object.keys(slots)) {
+      if (!live.has(id)) {
+        delete slots[id];
+        changed = true;
+      }
     }
-  }
-  const used = new Set(Object.values(slots));
+  };
+  if (ns === 'accounts') freeDead();
+  let used = new Set(Object.values(slots));
   for (const id of ids) {
     if (slots[id] !== undefined) continue;
+    if (used.size >= 8 && ns === 'assets') {
+      freeDead();
+      used = new Set(Object.values(slots));
+    }
     let free = -1;
     for (let i = 0; i < 8; i++) if (!used.has(i)) { free = i; break; }
     if (free === -1) continue;
@@ -49,7 +63,7 @@ export function assignSlots(ids: string[]): Record<string, number> {
   }
   if (changed) {
     try {
-      localStorage.setItem(KEY, JSON.stringify(slots));
+      localStorage.setItem(KEYS[ns], JSON.stringify(slots));
     } catch {
       /* ignore */
     }
@@ -57,4 +71,10 @@ export function assignSlots(ids: string[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const id of ids) out[id] = slots[id] ?? -1;
   return out;
+}
+
+/** Colour of a slot, or the neutral "other" colour when there is no slot. */
+export function slotColor(slot: number | undefined, dark: boolean): string {
+  if (slot === undefined || slot < 0) return dark ? OTHER_DARK : OTHER_LIGHT;
+  return seriesColors(dark)[slot];
 }

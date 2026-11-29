@@ -7,6 +7,7 @@ import { LiveBadge } from '../../components/LiveBadge';
 import { HoverTip } from '../../components/ui/HoverTip';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { cn } from '../../components/ui/cn';
+import { slotColor } from '../../lib/colors';
 import { dateLong } from '../../lib/dates';
 import { assetAmount, CURRENCY_NAME, money, percent, price, toNumber } from '../../lib/format';
 
@@ -15,7 +16,7 @@ const th = 'px-4 py-2.5 text-xs font-medium text-muted';
 export const AVG_PRICE_HELP =
   'Средняя цена покупки оставшихся лотов (FIFO: при продаже и выводе списываются самые ранние покупки). Внесённая валюта — по курсу ЦБ на дату внесения; купленная — по цене сделки с комиссией.';
 
-const COIN_NAME: Record<string, string> = {
+export const COIN_NAME: Record<string, string> = {
   BTC: 'Bitcoin', ETH: 'Ethereum', USDT: 'Tether', USDC: 'USD Coin', SOL: 'Solana', TON: 'Toncoin', BNB: 'BNB', XRP: 'XRP', DOGE: 'Dogecoin', TRX: 'TRON',
 };
 
@@ -27,17 +28,20 @@ interface Props {
   on: string | undefined;
   live: boolean;
   dim: boolean;
+  assetSlots: Record<string, number>;
+  dark: boolean;
 }
 
 /**
  * All positions of the portfolio: quantity, average purchase price, current
  * price, value and unrealised P&L. Crypto rows add the live price and 24 h change.
  */
-export function PositionsCard({ positions, prices, currency, on, live, dim }: Props) {
+export function PositionsCard({ positions, prices, currency, on, live, dim, assetSlots, dark }: Props) {
   const priceBy = new Map((live ? prices?.assets ?? [] : []).map((p) => [p.asset, p]));
   const rows = positions ? [...positions].filter((p) => toNumber(p.amount) !== 0).sort((a, b) => toNumber(b.value) - toNumber(a.value)) : undefined;
   if (rows && rows.length === 0) return null;
   const hasCrypto = !!rows?.some((r) => !isFiat(r.currency));
+  const total = rows?.reduce((sum, r) => sum + toNumber(r.value), 0) ?? 0;
 
   return (
     <div className={cn('card overflow-hidden shadow-card transition-opacity duration-200', dim && 'opacity-60')}>
@@ -66,6 +70,7 @@ export function PositionsCard({ positions, prices, currency, on, live, dim }: Pr
             </th>
             <th className={cn(th, 'text-right')}>Цена сейчас</th>
             {live && hasCrypto && <th className={cn(th, 'text-right')}>За 24 ч</th>}
+            <th className={cn(th, 'text-left')}>Доля</th>
             <th className={cn(th, 'text-right')}>Стоимость</th>
             <th className={cn(th, 'pr-6 text-right')}>Прибыль</th>
           </tr>
@@ -74,7 +79,7 @@ export function PositionsCard({ positions, prices, currency, on, live, dim }: Pr
           {!rows
             ? [0, 1, 2].map((i) => (
                 <tr key={i} className="border-b border-line last:border-0">
-                  {Array.from({ length: 6 }, (_, j) => (
+                  {Array.from({ length: 7 }, (_, j) => (
                     <td key={j} className={cn('px-4 py-4', j === 0 && 'pl-6')}>
                       <Skeleton className="h-4" />
                     </td>
@@ -115,6 +120,9 @@ export function PositionsCard({ positions, prices, currency, on, live, dim }: Pr
                         {live24 ? <Delta value={live24.change_24h} text={percent(live24.change_24h)} /> : <span className="text-subtle">—</span>}
                       </td>
                     )}
+                    <td className="px-4 py-3">
+                      <ShareCell share={total > 0 ? toNumber(r.value) / total : 0} color={slotColor(assetSlots[r.currency], dark)} />
+                    </td>
                     <td className="num px-4 py-3 text-right font-medium">{money(r.value, currency)}</td>
                     <td className="py-3 pl-4 pr-6 text-right">
                       {same ? (
@@ -135,6 +143,21 @@ export function PositionsCard({ positions, prices, currency, on, live, dim }: Pr
               })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/** Share of the portfolio: a short bar in the entity colour and the percent. */
+export function ShareCell({ share, color }: { share: number; color: string }) {
+  return (
+    <div className="flex min-w-[120px] items-center gap-2.5">
+      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-3">
+        <div
+          className="h-full rounded-full transition-[width] duration-500"
+          style={{ width: `${Math.max(0, Math.min(100, share * 100))}%`, backgroundColor: color }}
+        />
+      </div>
+      <span className="num w-12 text-right text-xs text-muted">{percent(String(share), { signed: false })}</span>
     </div>
   );
 }
