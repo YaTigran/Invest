@@ -8,10 +8,10 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import date, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Callable, Mapping, Protocol
 
 from invest.money import Currency, Money
+from invest.marketdata import MarketDataStore
 from invest.yearcache import NETWORK_ERRORS, YearSeriesCache
 
 
@@ -70,12 +70,12 @@ class CbrRateProvider:
 
     def __init__(
         self,
-        cache_dir: Path | str | None = None,
+        store: MarketDataStore | None = None,
         timeout: float = 5.0,
         today: Callable[[], date] = date.today,
     ):
         self._timeout = timeout
-        self._cache = YearSeriesCache(self._fetch_year, cache_dir, "cbr", today)
+        self._cache = YearSeriesCache(self._fetch_year, store, "cbr", today)
 
     def rate(self, currency: Currency, on: date) -> Decimal:
         if currency == Currency.RUB:

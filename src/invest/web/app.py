@@ -20,6 +20,7 @@ from pydantic import AfterValidator, BaseModel, Field, model_validator
 from invest.accounts import SubAccountKind
 from invest.costbasis import Position, build_cost_basis
 from invest.fx import CbrRateProvider, convert
+from invest.marketdata import MarketDataStore, import_json_cache
 from invest.money import Currency, Money, is_fiat, normalize_asset
 from invest.prices import BinancePriceProvider, MarketRates
 from invest.returns import ReturnResult, calculate_return
@@ -236,6 +237,20 @@ class PriceWarmer:
             self._stop.wait(self._interval)
 
 
+_market_stores: dict[str, MarketDataStore] = {}
+
+
+def market_store(data_dir: Path) -> MarketDataStore:
+    """The market data database of `data_dir` (one per process). Old JSON caches are moved into it."""
+    path = str(Path(data_dir) / "market.db")
+    if path not in _market_stores:
+        store = MarketDataStore(path)
+        for old in ("cbr_cache", "price_cache"):
+            import_json_cache(store, Path(data_dir) / old)
+        _market_stores[path] = store
+    return _market_stores[path]
+
+
 def create_app(
     storage: Storage | None = None,
     rates: MarketRates | None = None,
@@ -245,8 +260,8 @@ def create_app(
     data_dir = Path(os.environ.get("INVEST_DATA_DIR", REPO_ROOT / "data"))
     storage = storage or Storage(data_dir / "invest.db")
     rates = rates or MarketRates(
-        fiat=CbrRateProvider(cache_dir=data_dir / "cbr_cache"),
-        crypto=BinancePriceProvider(cache_dir=data_dir / "price_cache"),
+        fiat=CbrRateProvider(store=market_store(data_dir)),
+        crypto=BinancePriceProvider(store=market_store(data_dir)),
     )
     if frontend_dist is None:
         frontend_dist = Path(os.environ.get("INVEST_FRONTEND_DIST", REPO_ROOT / "frontend" / "dist"))

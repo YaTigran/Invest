@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from invest import CashAccount, Currency, Money, StaticRateProvider, calculate_return
 from invest.accounts import CryptoAccount
 from invest.prices import BinancePriceProvider, MarketRates, StaticCryptoPrices, UnknownAsset
+from invest.marketdata import MarketDataStore
 from invest.storage import SCHEMA_VERSION, Storage
 from invest.web import create_app
 
@@ -237,18 +238,19 @@ def test_binance_history_and_live(monkeypatch, tmp_path):
         return {"lastPrice": "60000.10", "priceChangePercent": "-2.5"}
 
     monkeypatch.setattr(BinancePriceProvider, "_get", fake_get)
-    p = BinancePriceProvider(cache_dir=tmp_path, today=lambda: date(2025, 6, 1))
+    store = MarketDataStore(tmp_path / "market.db")
+    p = BinancePriceProvider(store=store, today=lambda: date(2025, 6, 1))
 
     assert p.price_usd("BTC", date(2024, 1, 2)) == D("45000.5")
     assert p.price_usd("BTC", date(2024, 1, 10)) == D("46000")  # last known close
     assert p.price_usd("BTC", date(2025, 6, 1)) == D("60000.10")  # today -> live
     assert p.live("BTC").change_24h == D("-0.025")
     assert p.price_usd("USDT", date(2020, 1, 1)) == 1
-    assert (tmp_path / "binance_BTC_2024.json").exists()
+    assert store.year_info("binance", "BTC", 2024) == (True, date(2025, 6, 1))
 
     # Live price is cached for 60 s, past year is cached on disk.
     p.live("BTC")
-    p2 = BinancePriceProvider(cache_dir=tmp_path, today=lambda: date(2025, 6, 1))
+    p2 = BinancePriceProvider(store=store, today=lambda: date(2025, 6, 1))
     monkeypatch.setattr(BinancePriceProvider, "_get", lambda *a, **k: pytest.fail("must use disk cache"))
     assert p2.price_usd("BTC", date(2024, 1, 3)) == D("46000")
     assert calls.count(("/ticker/24hr", "BTCUSDT")) == 1

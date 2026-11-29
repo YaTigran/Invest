@@ -12,11 +12,11 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from pathlib import Path
 from typing import Callable, Protocol
 
 from invest.fx import RateProvider
 from invest.money import Asset, Currency, is_fiat
+from invest.marketdata import MarketDataStore
 from invest.yearcache import NETWORK_ERRORS, YearSeriesCache
 
 # Coins with a fixed price of 1 USD. Binance has no USDT/USD pair.
@@ -60,7 +60,7 @@ class BinancePriceProvider:
 
     def __init__(
         self,
-        cache_dir: Path | str | None = None,
+        store: MarketDataStore | None = None,
         live_ttl: float = 60.0,
         timeout: float = 10.0,
         today: Callable[[], date] = date.today,
@@ -68,7 +68,7 @@ class BinancePriceProvider:
         self._live_ttl = live_ttl
         self._timeout = timeout
         self._today = today
-        self._cache = YearSeriesCache(self._fetch_year, cache_dir, "binance", today)
+        self._cache = YearSeriesCache(self._fetch_year, store, "binance", today)
         self._live: dict[Asset, tuple[float, LivePrice]] = {}
         self._unknown: set[Asset] = set()
         self._lock = threading.RLock()

@@ -145,8 +145,9 @@ interface ReturnData {
 - Fiat: official CBR rates.
 - Crypto: Binance spot pair `<SYMBOL>USDT`, USDT = 1 USD. The value in RUB/EUR = price in USD × CBR rate.
   Past dates use the daily close (UTC). Today uses the live price.
-- Past years are downloaded once and cached on disk (`data/cbr_cache`, `data/price_cache`).
-  The current year is downloaded again once per day.
+- Rates and prices are stored in the market data database `data/market.db`.
+  Past years are downloaded once; the current year is downloaded again once per day
+  (not again after a restart on the same day).
 - A background thread on the server refreshes today's CBR rates and live prices of held coins
   at start and every 60 s, so API requests usually read a warm cache.
 - If cbr.ru or Binance is not available, the server uses the last saved data (it can be old).

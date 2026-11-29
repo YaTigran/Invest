@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import bisect
-import json
 import logging
 import threading
 import urllib.error
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from typing import Callable
+
+from invest.marketdata import MarketDataStore
 
 log = logging.getLogger(__name__)
 
@@ -20,80 +20,75 @@ Series = dict[date, Decimal]
 
 
 class YearSeriesCache:
-    """Loads a series for one (key, year) with `fetch` and keeps it.
+    """Loads a series for one (symbol, year) with `fetch` and keeps it in memory
+    and in the market data database (`store`, optional).
 
-    - Past years: memory, then disk file `<prefix>_<key>_<year>.json`, then `fetch`.
-      Data of a past year does not change, so it is never loaded again.
-    - The current year: loaded again once per day. A copy goes to
-      `<prefix>_<key>_<year>.partial.json`.
+    - Past years: memory, then the database (if the year is complete), then `fetch`.
+      A past year does not change, so it is downloaded only once.
+    - The current year: downloaded again once per day. If the database already has it
+      from today (for example, after a restart), it is not downloaded.
     - If `fetch` fails with a network error, the last saved data is used
-      (memory or the partial file). So a short outage of the source does not
-      break the app; the values can be one or more days old.
+      (memory or the database). So a short outage of the source does not break the
+      app; the values can be one or more days old.
     """
 
     def __init__(
         self,
         fetch: Callable[[str, int], Series],
-        cache_dir: Path | str | None,
-        prefix: str,
+        store: MarketDataStore | None,
+        source: str,
         today: Callable[[], date] = date.today,
     ):
         self._fetch = fetch
-        self._dir = Path(cache_dir) if cache_dir else None
-        self._prefix = prefix
+        self._store = store
+        self._source = source
         self._today = today
         self._memory: dict[tuple[str, int], tuple[list[date], list[Decimal], date]] = {}
         self._lock = threading.RLock()
 
-    def last_on_or_before(self, key: str, on: date) -> Decimal | None:
+    def last_on_or_before(self, symbol: str, on: date) -> Decimal | None:
         """Value for the last date <= `on` in the year of `on`, or None."""
-        dates, values = self.year(key, on.year)
+        dates, values = self.year(symbol, on.year)
         i = bisect.bisect_right(dates, on) - 1
         return values[i] if i >= 0 else None
 
-    def year(self, key: str, year: int) -> tuple[list[date], list[Decimal]]:
+    def year(self, symbol: str, year: int) -> tuple[list[date], list[Decimal]]:
         today = self._today()
         with self._lock:
-            cached = self._memory.get((key, year))
+            cached = self._memory.get((symbol, year))
             if cached and (year < today.year or cached[2] == today):
                 return cached[0], cached[1]
-            data = self._read(key, year, partial=False) if year < today.year else None
+            data = self._from_store_if_fresh(symbol, year, today)
             if data is None:
                 try:
-                    data = self._fetch(key, year)
+                    data = self._fetch(symbol, year)
                 except NETWORK_ERRORS as e:
-                    data = self._stale(key, year, cached)
+                    data = self._stale(symbol, year, cached)
                     if data is None:
                         raise
-                    log.warning("%s %s %s: source is not available (%s), using saved data", self._prefix, key, year, e)
+                    log.warning("%s %s %s: source is not available (%s), using saved data", self._source, symbol, year, e)
                 else:
-                    self._write(key, year, data, partial=year >= today.year)
+                    if self._store is not None:
+                        self._store.save_year(self._source, symbol, year, data, year < today.year, today)
             items = sorted(data.items())
             result = ([d for d, _ in items], [v for _, v in items], today)
-            self._memory[(key, year)] = result
+            self._memory[(symbol, year)] = result
             return result[0], result[1]
 
-    def _stale(self, key, year, cached) -> Series | None:
+    def _from_store_if_fresh(self, symbol: str, year: int, today: date) -> Series | None:
+        if self._store is None:
+            return None
+        info = self._store.year_info(self._source, symbol, year)
+        if info is None:
+            return None
+        complete, loaded_on = info
+        if complete or (year >= today.year and loaded_on == today):
+            return self._store.read_year(self._source, symbol, year)
+        return None
+
+    def _stale(self, symbol: str, year: int, cached) -> Series | None:
         if cached:
             return dict(zip(cached[0], cached[1]))
-        return self._read(key, year, partial=True)
-
-    def _path(self, key: str, year: int, partial: bool) -> Path | None:
-        if self._dir is None:
-            return None
-        return self._dir / f"{self._prefix}_{key}_{year}{'.partial' if partial else ''}.json"
-
-    def _read(self, key: str, year: int, partial: bool) -> Series | None:
-        path = self._path(key, year, partial)
-        if path is None or not path.exists():
-            return None
-        return {date.fromisoformat(k): Decimal(v) for k, v in json.loads(path.read_text()).items()}
-
-    def _write(self, key: str, year: int, data: Series, partial: bool) -> None:
-        path = self._path(key, year, partial)
-        if path is None:
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({k.isoformat(): str(v) for k, v in data.items()}))
-        tmp.replace(path)
+        if self._store is not None and self._store.year_info(self._source, symbol, year) is not None:
+            return self._store.read_year(self._source, symbol, year)
+        return None

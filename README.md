@@ -20,9 +20,12 @@ cd frontend && npm install && npm run build && cd ..
 
 Open http://127.0.0.1:8000. API docs: http://127.0.0.1:8000/api/docs.
 
-Data is stored in `data/invest.db` (SQLite). CBR rates are cached in `data/cbr_cache/`,
-crypto prices (Binance) in `data/price_cache/`. Before a schema change the app saves a copy
-of the database as `data/invest.db.bak-v<N>`.
+Data is stored in `data/` (not in git):
+- `invest.db` — accounts and operations (SQLite). Before a schema change the app saves
+  a copy as `invest.db.bak-v<N>`.
+- `market.db` — market data (SQLite): CBR rates and Binance prices by date. Past years are
+  downloaded once; the current year is updated once per day. It can be deleted at any time:
+  the data is downloaded again.
 To use another folder, set `INVEST_DATA_DIR`.
 
 ## Frontend development
@@ -46,7 +49,8 @@ The Vite dev server proxies `/api` to `http://127.0.0.1:8000`.
 - `src/invest/money.py` — currencies and money.
 - `src/invest/fx.py` — CBR exchange rates.
 - `src/invest/prices.py` — crypto prices (Binance) and `MarketRates` (fiat + crypto).
-- `src/invest/yearcache.py` — yearly cache of rates/prices with a fallback for outages.
+- `src/invest/marketdata.py` — market data database (`data/market.db`).
+- `src/invest/yearcache.py` — loads rates/prices by years into memory and `market.db`, with a fallback for outages.
 - `src/invest/accounts/` — `SubAccount` interface and sub-account types.
 - `src/invest/returns.py` — return calculation (Modified Dietz).
 - `src/invest/portfolio.py` — portfolio of sub-accounts.

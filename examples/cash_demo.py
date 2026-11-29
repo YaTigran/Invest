@@ -6,8 +6,9 @@ Run: .venv/bin/python examples/cash_demo.py
 from datetime import date
 
 from invest import CashAccount, CbrRateProvider, Currency, Money, Portfolio
+from invest.marketdata import MarketDataStore
 
-rates = CbrRateProvider(cache_dir=".cache/cbr")
+rates = CbrRateProvider(store=MarketDataStore("data/market.db"))
 
 home = CashAccount("home", "Cash at home")
 home.deposit(date(2024, 1, 10), Money("5000", Currency.USD), note="Savings")
