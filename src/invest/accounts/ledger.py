@@ -1,0 +1,188 @@
+"""Sub-accounts whose value is a set of asset balances built from operations.
+
+Cash and crypto accounts work this way: the balance of each asset is the sum of
+operations. Value = sum of balances at the rates (or prices) of the date.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+from invest.accounts.base import CashFlow, SubAccount
+from invest.money import Asset, Money, is_fiat
+
+
+@dataclass(frozen=True, slots=True)
+class Deposit:
+    """Asset comes into the account.
+
+    `source` is the id of the sub-account the asset comes from. `None` means
+    it comes from outside the portfolio (for example, salary). This is a flow.
+    """
+
+    date: date
+    amount: Money
+    source: str | None = None
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Withdrawal:
+    """Asset goes out of the account. This is a flow.
+
+    `destination` is the id of the sub-account that gets the asset. `None` means
+    it goes outside the portfolio (for example, spending).
+    `fee` (for example, a network fee) is an expense: it is not a part of the flow.
+    """
+
+    date: date
+    amount: Money
+    destination: str | None = None
+    note: str = ""
+    fee: Money | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Exchange:
+    """Exchange inside the account: `sold` goes out, `bought` comes in (buy/sell crypto too).
+
+    This is not a flow. The difference between the deal price and the market price
+    becomes profit or loss. `fee` is an expense.
+    """
+
+    date: date
+    sold: Money
+    bought: Money
+    note: str = ""
+    fee: Money | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Income:
+    """Income inside the account: staking, Earn, interest, airdrop. Not a flow: it is profit."""
+
+    date: date
+    amount: Money
+    note: str = ""
+
+
+Operation = Deposit | Withdrawal | Exchange | Income
+
+
+class LedgerAccount(SubAccount):
+    """Base for accounts made of asset balances. Subclasses set the rules."""
+
+    fiat_only: bool = False
+    allow_income: bool = True
+    allow_fees: bool = True
+
+    def __init__(self, id: str, name: str | None = None):
+        super().__init__(id, name)
+        self._operations: list[Operation] = []
+
+    @property
+    def operations(self) -> list[Operation]:
+        # Stable sort: operations of one day keep the order in which they were added.
+        return sorted(self._operations, key=lambda op: op.date)
+
+    def add(self, *operations: Operation):
+        """Add operations. Raises ValueError if a rule breaks or a balance becomes negative."""
+        for op in operations:
+            self._validate_operation(op)
+        candidate = self._operations + list(operations)
+        _check_balances(sorted(candidate, key=lambda op: op.date))
+        self._operations = candidate
+        return self
+
+    def deposit(self, on: date, amount: Money, source: str | None = None, note: str = ""):
+        return self.add(Deposit(on, amount, source, note))
+
+    def withdraw(self, on: date, amount: Money, destination: str | None = None, note: str = "", fee: Money | None = None):
+        return self.add(Withdrawal(on, amount, destination, note, fee))
+
+    def exchange(self, on: date, sold: Money, bought: Money, note: str = "", fee: Money | None = None):
+        return self.add(Exchange(on, sold, bought, note, fee))
+
+    def income(self, on: date, amount: Money, note: str = ""):
+        return self.add(Income(on, amount, note))
+
+    def balances(self, on: date) -> dict[Asset, Decimal]:
+        """Balance by asset at the end of day `on`. Zero balances are not included."""
+        result: dict[Asset, Decimal] = defaultdict(Decimal)
+        for op in self.operations:
+            if op.date > on:
+                break
+            for m in _deltas(op):
+                result[m.currency] += m.amount
+        return {c: a for c, a in result.items() if a != 0}
+
+    def holdings(self, on: date) -> list[Money]:
+        return [Money(a, c) for c, a in self.balances(on).items()]
+
+    def flows(self, start: date, end: date) -> list[CashFlow]:
+        result = []
+        for op in self.operations:
+            if not (start < op.date <= end):
+                continue
+            if isinstance(op, Deposit):
+                result.append(CashFlow(op.date, op.amount, op.source))
+            elif isinstance(op, Withdrawal):
+                result.append(CashFlow(op.date, -op.amount, op.destination))
+        return result
+
+    def assets(self) -> set[Asset]:
+        """All assets that were ever in the account."""
+        return {m.currency for op in self._operations for m in _deltas(op)}
+
+    def _validate_operation(self, op: Operation) -> None:
+        amounts = _amounts(op)
+        if any(m.amount <= 0 for m in amounts):
+            raise ValueError(f"Amounts must be positive: {op}")
+        if isinstance(op, Exchange) and op.sold.currency == op.bought.currency:
+            raise ValueError(f"Exchange needs two different currencies: {op}")
+        if isinstance(op, Income) and not self.allow_income:
+            raise ValueError(f"Income is not allowed for {self.kind}: {op}")
+        if getattr(op, "fee", None) is not None and not self.allow_fees:
+            raise ValueError(f"Fees are not allowed for {self.kind}: {op}")
+        if self.fiat_only:
+            for m in amounts:
+                if not is_fiat(m.currency):
+                    raise ValueError(f"Only fiat is allowed for {self.kind}: {m.currency}")
+
+
+def _amounts(op: Operation) -> list[Money]:
+    if isinstance(op, Exchange):
+        result = [op.sold, op.bought]
+    else:
+        result = [op.amount]
+    fee = getattr(op, "fee", None)
+    if fee is not None:
+        result.append(fee)
+    return result
+
+
+def _deltas(op: Operation) -> list[Money]:
+    """Balance changes of an operation. The fee goes out after the main part."""
+    if isinstance(op, (Deposit, Income)):
+        return [op.amount]
+    if isinstance(op, Withdrawal):
+        result = [-op.amount]
+    else:
+        result = [-op.sold, op.bought]
+    if op.fee is not None:
+        result.append(-op.fee)
+    return result
+
+
+def _check_balances(ops: list[Operation]) -> None:
+    balance: dict[Asset, Decimal] = defaultdict(Decimal)
+    for op in ops:
+        # Check after the whole operation: in "sell X, pay fee in X" the order inside does not matter.
+        for m in _deltas(op):
+            balance[m.currency] += m.amount
+        for m in _deltas(op):
+            if balance[m.currency] < 0:
+                raise ValueError(f"Negative {m.currency} balance after {op}")

@@ -1,0 +1,140 @@
+import { HelpCircle } from 'lucide-react';
+import { isFiat, type Currency, type Position, type Prices } from '../../api/types';
+import { CoinIcon } from '../../components/CoinIcon';
+import { Delta } from '../../components/Delta';
+import { pnlClass } from '../../components/HoldingChip';
+import { LiveBadge } from '../../components/LiveBadge';
+import { HoverTip } from '../../components/ui/HoverTip';
+import { Skeleton } from '../../components/ui/Skeleton';
+import { cn } from '../../components/ui/cn';
+import { dateLong } from '../../lib/dates';
+import { assetAmount, CURRENCY_NAME, money, percent, price, toNumber } from '../../lib/format';
+
+const th = 'px-4 py-2.5 text-xs font-medium text-muted';
+
+export const AVG_PRICE_HELP =
+  'Средняя цена покупки оставшихся лотов (FIFO: при продаже и выводе списываются самые ранние покупки). Внесённая валюта — по курсу ЦБ на дату внесения; купленная — по цене сделки с комиссией.';
+
+const COIN_NAME: Record<string, string> = {
+  BTC: 'Bitcoin', ETH: 'Ethereum', USDT: 'Tether', USDC: 'USD Coin', SOL: 'Solana', TON: 'Toncoin', BNB: 'BNB', XRP: 'XRP', DOGE: 'Dogecoin', TRX: 'TRON',
+};
+
+interface Props {
+  positions: Position[] | undefined;
+  /** Live crypto prices (only when the period ends today). */
+  prices: Prices | undefined;
+  currency: Currency;
+  on: string | undefined;
+  live: boolean;
+  dim: boolean;
+}
+
+/**
+ * All positions of the portfolio: quantity, average purchase price, current
+ * price, value and unrealised P&L. Crypto rows add the live price and 24 h change.
+ */
+export function PositionsCard({ positions, prices, currency, on, live, dim }: Props) {
+  const priceBy = new Map((live ? prices?.assets ?? [] : []).map((p) => [p.asset, p]));
+  const rows = positions ? [...positions].filter((p) => toNumber(p.amount) !== 0).sort((a, b) => toNumber(b.value) - toNumber(a.value)) : undefined;
+  if (rows && rows.length === 0) return null;
+  const hasCrypto = !!rows?.some((r) => !isFiat(r.currency));
+
+  return (
+    <div className={cn('card overflow-hidden shadow-card transition-opacity duration-200', dim && 'opacity-60')}>
+      <div className="flex items-center justify-between px-6 py-4">
+        <div>
+          <h2 className="text-[15px] font-semibold tracking-tight">Позиции</h2>
+          <p className="mt-0.5 text-[13px] text-muted">
+            Весь портфель по активам{on ? `, на ${dateLong(on)}` : ''} · в {currency}
+            {hasCrypto && ' · крипта по ценам Binance'}
+          </p>
+        </div>
+        {live && hasCrypto && prices && <LiveBadge at={prices.updated_at} />}
+      </div>
+      <table className="w-full text-[13px]">
+        <thead className="border-y border-line bg-surface-2/50">
+          <tr>
+            <th className={cn(th, 'pl-6 text-left')}>Актив</th>
+            <th className={cn(th, 'text-right')}>Количество</th>
+            <th className={cn(th, 'text-right')}>
+              <HoverTip align="center" tip={<span className="block w-[320px] whitespace-normal leading-5">{AVG_PRICE_HELP}</span>}>
+                <span className="inline-flex cursor-help items-center gap-1">
+                  Средняя цена
+                  <HelpCircle className="h-3.5 w-3.5 text-subtle" />
+                </span>
+              </HoverTip>
+            </th>
+            <th className={cn(th, 'text-right')}>Цена сейчас</th>
+            {live && hasCrypto && <th className={cn(th, 'text-right')}>За 24 ч</th>}
+            <th className={cn(th, 'text-right')}>Стоимость</th>
+            <th className={cn(th, 'pr-6 text-right')}>Прибыль</th>
+          </tr>
+        </thead>
+        <tbody>
+          {!rows
+            ? [0, 1, 2].map((i) => (
+                <tr key={i} className="border-b border-line last:border-0">
+                  {Array.from({ length: 6 }, (_, j) => (
+                    <td key={j} className={cn('px-4 py-4', j === 0 && 'pl-6')}>
+                      <Skeleton className="h-4" />
+                    </td>
+                  ))}
+                </tr>
+              ))
+            : rows.map((r) => {
+                const live24 = priceBy.get(r.currency);
+                const same = r.currency === currency;
+                // Current price: live crypto price, else value / quantity (display only).
+                const now = live24 ? live24.price : same ? null : String(toNumber(r.value) / toNumber(r.amount));
+                const fiat = isFiat(r.currency);
+                return (
+                  <tr key={r.currency} className="border-b border-line transition-colors last:border-0 hover:bg-surface-2/40">
+                    <td className="py-3 pl-6 pr-4">
+                      <div className="flex items-center gap-3">
+                        <CoinIcon asset={r.currency} />
+                        <div>
+                          <div className="font-semibold tracking-tight">{r.currency}</div>
+                          <div className="text-xs text-subtle">{fiat ? CURRENCY_NAME[r.currency as Currency] : COIN_NAME[r.currency] ?? 'Криптовалюта'}</div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="num px-4 py-3 text-right text-muted">{assetAmount(r.amount, r.currency)}</td>
+                    <td className="num px-4 py-3 text-right">{r.avg_price !== null ? price(r.avg_price, currency) : <span className="text-subtle">—</span>}</td>
+                    <td className="px-4 py-3 text-right">
+                      {now !== null ? (
+                        <>
+                          <div className="num font-medium">{price(now, currency)}</div>
+                          {live24 && currency !== 'USD' && <div className="num mt-0.5 text-xs text-subtle">{price(live24.price_usd, 'USD')}</div>}
+                        </>
+                      ) : (
+                        <span className="text-subtle">—</span>
+                      )}
+                    </td>
+                    {live && hasCrypto && (
+                      <td className="px-4 py-3 text-right">
+                        {live24 ? <Delta value={live24.change_24h} text={percent(live24.change_24h)} /> : <span className="text-subtle">—</span>}
+                      </td>
+                    )}
+                    <td className="num px-4 py-3 text-right font-medium">{money(r.value, currency)}</td>
+                    <td className="py-3 pl-4 pr-6 text-right">
+                      {same ? (
+                        <span className="text-subtle">—</span>
+                      ) : (
+                        <>
+                          <div className={cn('num font-medium', pnlClass(r.pnl))}>{money(r.pnl, currency, { signed: true })}</div>
+                          {r.pnl_rate !== null && (
+                            <div className="mt-0.5 flex justify-end">
+                              <Delta value={r.pnl} text={percent(r.pnl_rate)} className="text-xs" />
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

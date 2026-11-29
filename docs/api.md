@@ -1,0 +1,153 @@
+# HTTP API
+
+Base URL: `/api`. JSON. Server: FastAPI on `http://127.0.0.1:8000`.
+
+Rules:
+- Amounts are **strings** with a decimal point (`"1234.50"`, `"0.00012345"`). Do not use floats.
+  Analytics values (value, profit, price) are rounded to 0.01 of the report currency.
+  Quantities of assets (operation amounts, holdings) are not rounded (crypto can have 8+ digits).
+- Dates are `YYYY-MM-DD`. Date-times are ISO 8601 with timezone.
+- Report currency: `"RUB" | "USD" | "EUR"` (fiat).
+- Asset: a fiat currency or a crypto symbol in upper case: `"RUB"`, `"USD"`, `"BTC"`, `"ETH"`, `"USDT"`, ...
+- Sub-account kind: `"cash" | "crypto" | "deposit" | "brokerage"`. Now `"cash"` and `"crypto"` can be created.
+- Errors: HTTP 4xx with body `{"detail": "<text for the user>"}`.
+  Business errors (for example, negative balance) use 422 or 409 and `detail` is a string.
+
+## Rules by account kind
+
+| | cash | crypto |
+|---|---|---|
+| Assets | fiat only | fiat and crypto |
+| deposit / withdrawal | yes | yes |
+| exchange | yes | yes (this is buy/sell: sold → bought) |
+| income | no | yes (staking, Earn, airdrop) |
+| fee on withdrawal / exchange | no | yes (optional) |
+| transfer | fiat; to cash account only fiat | any asset |
+
+## Types
+
+```ts
+type Currency = "RUB" | "USD" | "EUR";
+type Asset = string; // Currency or crypto symbol
+type Kind = "cash" | "crypto" | "deposit" | "brokerage";
+
+interface Account { id: string; name: string; kind: Kind }
+
+interface Operation {
+  id: number;
+  account_id: string;
+  type: "deposit" | "withdrawal" | "exchange" | "income";
+  date: string;
+  amount: string;          // deposit/withdrawal/income: amount; exchange: sold amount
+  currency: Asset;         // deposit/withdrawal/income: asset; exchange: sold asset
+  bought_amount: string | null;  // only exchange
+  bought_currency: Asset | null; // only exchange
+  fee_amount: string | null;     // optional fee (withdrawal, exchange)
+  fee_currency: Asset | null;
+  counterparty: string | null; // account id for transfers inside the portfolio, else null
+  transfer_id: number | null;  // same value on both sides of one transfer
+  note: string;
+}
+
+interface Money { amount: string; currency: Asset }
+
+interface ReturnData {
+  start_value: string;
+  end_value: string;
+  net_flows: string;   // deposits minus withdrawals (income is not a flow, it is profit)
+  profit: string;
+  rate: string | null; // 0.05 = 5%; null if it cannot be calculated
+}
+```
+
+## Endpoints
+
+### Accounts
+- `GET /api/accounts` → `Account[]`
+- `POST /api/accounts` body `{ name: string, kind: Kind }` → 201 `Account` (id is generated). 422 for not supported kind.
+- `PATCH /api/accounts/{id}` body `{ name: string }` → `Account`
+- `DELETE /api/accounts/{id}` → 204. 409 if the account has operations.
+
+### Operations
+- `GET /api/operations?account_id=<id>` → `Operation[]`, newest first. Without `account_id` returns all operations.
+- `POST /api/operations` → 201 `Operation[]` (created operations; a transfer creates two). Body is one of:
+  - `{ type: "deposit",    account_id, date, amount, currency, note? }`
+  - `{ type: "withdrawal", account_id, date, amount, currency, fee_amount?, fee_currency?, note? }`
+  - `{ type: "exchange",   account_id, date, amount, currency, bought_amount, bought_currency, fee_amount?, fee_currency?, note? }`
+  - `{ type: "income",     account_id, date, amount, currency, note? }`
+  - `{ type: "transfer",   from_account, to_account, date, amount, currency, note? }`
+  `currency` / `bought_currency` / `fee_currency` are assets. `fee_amount` and `fee_currency` go together.
+  422 if a balance becomes negative, the asset is not allowed for the account kind,
+  there is no price for a crypto symbol (unknown coin), or data is not valid.
+- `DELETE /api/operations/{id}` → 204. Deletes both sides of a transfer. 409 if a balance becomes negative after delete.
+
+### Analytics
+- `GET /api/summary?currency=RUB&on=YYYY-MM-DD` (`on` default: today) →
+  ```ts
+  { currency: Currency; on: string; total: string;
+    accounts: { id: string; name: string; kind: Kind; value: string; holdings: Position[] }[];
+    positions: Position[] }  // whole portfolio, grouped by asset
+
+  interface Position {
+    amount: string;            // quantity of the asset
+    currency: Asset;
+    value: string;             // amount * price on `on`, in report currency
+    avg_price: string | null;  // average purchase price of 1 unit, in report currency;
+                               // null if the asset is the report currency (RUB in RUB)
+    cost: string;              // amount * avg_price (what was paid for what is left)
+    pnl: string;               // value - cost (unrealised profit)
+    pnl_rate: string | null;   // pnl / cost; null if cost is 0
+  }
+  ```
+  For today crypto uses the live price (refreshed at most once per minute on the server).
+
+  Purchase price: FIFO by transactions. Each acquisition is a lot; its cost is converted at CBR on the deal date:
+  - deposit from outside: CBR rate (crypto: Binance price × CBR USD) on the deposit date;
+  - exchange / buy: what was given (sold amount at CBR on the deal date) + fee;
+  - income (staking): market price on the date.
+  Sell / withdrawal / fee take the oldest lots first. A transfer between own accounts moves
+  the lots with their dates and costs. `avg_price` = cost of the remaining lots / their quantity.
+- `GET /api/returns?currency=RUB&start=YYYY-MM-DD&end=YYYY-MM-DD` →
+  ```ts
+  { currency: Currency; start: string; end: string;
+    portfolio: ReturnData & { by_currency: Record<Currency, ReturnData> };
+    accounts: ({ id: string; name: string; kind: Kind; by_currency: Record<Currency, ReturnData> } & ReturnData)[] }
+  ```
+  The period includes both days: start value = value at the end of the day before `start`,
+  flows = deposits/withdrawals from `start` to `end` inclusive. `end` may equal `start` (one day).
+  The top-level ReturnData fields are in `currency`. `by_currency` has the same period in RUB, USD and EUR
+  (always all three).
+- `GET /api/history?currency=RUB&start=YYYY-MM-DD&end=YYYY-MM-DD&points=60` →
+  `{ date: string; total: string; accounts: Record<string, string> }[]`
+  Portfolio value by date for charts. Dates are evenly spread from start to end (inclusive).
+
+### Prices (crypto)
+- `GET /api/prices?currency=RUB` → live prices of all crypto assets that are in the portfolio now:
+  ```ts
+  { currency: Currency; updated_at: string; // date-time of the oldest price in the list
+    assets: { asset: string; price: string; price_usd: string;
+              change_24h: string | null; // 0.012 = +1.2% for 24 h (in USD)
+              quantity: string;          // total quantity in the portfolio
+              value: string;             // quantity * price, in `currency`
+              avg_price: string | null;  // average purchase price, in `currency` (see /summary)
+              pnl: string;               // value - quantity * avg_price
+              pnl_rate: string | null }[] }
+  ```
+  Server cache: 60 s. The UI polls it (and `/summary`) once per minute while the page is visible.
+- `GET /api/prices/check?asset=BTC` → `{ asset: string; ok: boolean; price_usd: string | null }`.
+  Use it to validate a crypto symbol in the operation form.
+
+### Meta
+- `GET /api/meta` → `{ first_operation_date: string | null; today: string }`. Use `first_operation_date` for the "all time" period.
+
+## Prices and rates
+
+- Fiat: official CBR rates.
+- Crypto: Binance spot pair `<SYMBOL>USDT`, USDT = 1 USD. The value in RUB/EUR = price in USD × CBR rate.
+  Past dates use the daily close (UTC). Today uses the live price.
+- Past years are downloaded once and cached on disk (`data/cbr_cache`, `data/price_cache`).
+  The current year is downloaded again once per day.
+- A background thread on the server refreshes today's CBR rates and live prices of held coins
+  at start and every 60 s, so API requests usually read a warm cache.
+- If cbr.ru or Binance is not available, the server uses the last saved data (it can be old).
+  It returns 502 only if there is no saved data at all.

@@ -1,0 +1,436 @@
+"""SQLite storage for sub-accounts and operations.
+
+The database stores raw operations. Domain objects (CashAccount, Portfolio) are
+built from them on each read. All validation (for example, no negative balance)
+is done by the domain objects before a change is saved.
+"""
+
+from __future__ import annotations
+
+import functools
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Iterator
+
+from invest.accounts import (
+    CashAccount,
+    CryptoAccount,
+    Deposit,
+    Exchange,
+    Income,
+    LedgerAccount,
+    Operation,
+    SubAccount,
+    SubAccountKind,
+    Withdrawal,
+)
+from invest.money import Asset, Money, normalize_asset
+from invest.portfolio import Portfolio
+
+SCHEMA_VERSION = 2
+
+OPERATIONS_TABLE = """
+CREATE TABLE operations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id      TEXT NOT NULL REFERENCES accounts(id),
+    type            TEXT NOT NULL CHECK (type IN ('deposit', 'withdrawal', 'exchange', 'income')),
+    date            TEXT NOT NULL,
+    amount          TEXT NOT NULL,
+    currency        TEXT NOT NULL,
+    bought_amount   TEXT,
+    bought_currency TEXT,
+    fee_amount      TEXT,
+    fee_currency    TEXT,
+    counterparty    TEXT REFERENCES accounts(id),
+    transfer_id     INTEGER,
+    note            TEXT NOT NULL DEFAULT ''
+);
+"""
+
+SCHEMA = """
+CREATE TABLE accounts (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+""" + OPERATIONS_TABLE + """
+CREATE INDEX operations_account ON operations(account_id, date, id);
+"""
+
+ACCOUNT_CLASSES: dict[SubAccountKind, type[LedgerAccount]] = {
+    SubAccountKind.CASH: CashAccount,
+    SubAccountKind.CRYPTO: CryptoAccount,
+}
+SUPPORTED_KINDS = set(ACCOUNT_CLASSES)
+
+
+class StorageError(ValueError):
+    """Business error: the change is not allowed."""
+
+
+class NotFound(LookupError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRow:
+    id: str
+    name: str
+    kind: SubAccountKind
+
+
+@dataclass(frozen=True, slots=True)
+class OperationRow:
+    id: int
+    account_id: str
+    type: str
+    date: date
+    amount: Decimal
+    currency: Asset
+    bought_amount: Decimal | None
+    bought_currency: Asset | None
+    fee_amount: Decimal | None
+    fee_currency: Asset | None
+    counterparty: str | None
+    transfer_id: int | None
+    note: str
+
+
+def _locked(method):
+    """Run the method under the storage lock: one connection is shared by threads."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+class Storage:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        # One connection; FastAPI sync endpoints run in a thread pool, so allow
+        # use from other threads. Writes are short and serialised by SQLite.
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._migrate()
+        self._conn.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate(self) -> None:
+        """Create the schema or bring an old database to SCHEMA_VERSION."""
+        c = self._conn
+        version = c.execute("PRAGMA user_version").fetchone()[0]
+        has_tables = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'operations'").fetchone()
+        if not has_tables:
+            c.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+            return
+        if version >= SCHEMA_VERSION:
+            return
+        if self.path != ":memory:":
+            # Keep a copy of the old database before the change.
+            backup = Path(f"{self.path}.bak-v{version}")
+            if not backup.exists():
+                c.execute("VACUUM INTO ?", (str(backup),))
+        if version < 2:
+            # v1 -> v2: income type and fee columns. SQLite cannot change a CHECK,
+            # so the table is created again and the rows are copied.
+            c.execute("PRAGMA foreign_keys = OFF")
+            c.executescript(
+                "BEGIN;"
+                "ALTER TABLE operations RENAME TO operations_v1;"
+                + OPERATIONS_TABLE
+                + "INSERT INTO operations (id, account_id, type, date, amount, currency, bought_amount,"
+                "  bought_currency, counterparty, transfer_id, note)"
+                " SELECT id, account_id, type, date, amount, currency, bought_amount,"
+                "  bought_currency, counterparty, transfer_id, note FROM operations_v1;"
+                "DROP TABLE operations_v1;"
+                "DROP INDEX IF EXISTS operations_account;"
+                "CREATE INDEX operations_account ON operations(account_id, date, id);"
+                f"PRAGMA user_version = {SCHEMA_VERSION};"
+                "COMMIT;"
+            )
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    # --- accounts -----------------------------------------------------------
+
+    @_locked
+    def list_accounts(self) -> list[AccountRow]:
+        rows = self._conn.execute("SELECT id, name, kind FROM accounts ORDER BY created_at, rowid")
+        return [AccountRow(r["id"], r["name"], SubAccountKind(r["kind"])) for r in rows]
+
+    @_locked
+    def get_account(self, account_id: str) -> AccountRow:
+        r = self._conn.execute("SELECT id, name, kind FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if r is None:
+            raise NotFound(f"Счёт {account_id!r} не найден")
+        return AccountRow(r["id"], r["name"], SubAccountKind(r["kind"]))
+
+    @_locked
+    def create_account(self, name: str, kind: SubAccountKind | str) -> AccountRow:
+        kind = SubAccountKind(kind)
+        name = name.strip()
+        if not name:
+            raise StorageError("Название счёта не может быть пустым")
+        if kind not in SUPPORTED_KINDS:
+            raise StorageError(f"Тип счёта {kind} пока не поддерживается")
+        account_id = f"{kind}-{uuid.uuid4().hex[:8]}"
+        with self._tx() as c:
+            c.execute("INSERT INTO accounts (id, name, kind) VALUES (?, ?, ?)", (account_id, name, kind.value))
+        return AccountRow(account_id, name, kind)
+
+    @_locked
+    def rename_account(self, account_id: str, name: str) -> AccountRow:
+        name = name.strip()
+        if not name:
+            raise StorageError("Название счёта не может быть пустым")
+        with self._tx() as c:
+            cur = c.execute("UPDATE accounts SET name = ? WHERE id = ?", (name, account_id))
+            if cur.rowcount == 0:
+                raise NotFound(f"Счёт {account_id!r} не найден")
+        return self.get_account(account_id)
+
+    @_locked
+    def delete_account(self, account_id: str) -> None:
+        with self._tx() as c:
+            self.get_account(account_id)
+            used = c.execute(
+                "SELECT 1 FROM operations WHERE account_id = ? OR counterparty = ? LIMIT 1",
+                (account_id, account_id),
+            ).fetchone()
+            if used:
+                raise StorageError("У счёта есть операции. Сначала удалите их.")
+            c.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+
+    # --- operations ---------------------------------------------------------
+
+    @_locked
+    def list_operations(self, account_id: str | None = None) -> list[OperationRow]:
+        sql = "SELECT * FROM operations"
+        args: tuple = ()
+        if account_id is not None:
+            sql += " WHERE account_id = ?"
+            args = (account_id,)
+        sql += " ORDER BY date DESC, id DESC"
+        return [_op_row(r) for r in self._conn.execute(sql, args)]
+
+    @_locked
+    def add_deposit(self, account_id: str, on: date, amount: Money, note: str = "") -> list[OperationRow]:
+        return self.add_operation(account_id, Deposit(on, amount, None, note))
+
+    @_locked
+    def add_withdrawal(
+        self, account_id: str, on: date, amount: Money, note: str = "", fee: Money | None = None
+    ) -> list[OperationRow]:
+        return self.add_operation(account_id, Withdrawal(on, amount, None, note, fee))
+
+    @_locked
+    def add_exchange(
+        self, account_id: str, on: date, sold: Money, bought: Money, note: str = "", fee: Money | None = None
+    ) -> list[OperationRow]:
+        return self.add_operation(account_id, Exchange(on, sold, bought, note, fee))
+
+    @_locked
+    def add_income(self, account_id: str, on: date, amount: Money, note: str = "") -> list[OperationRow]:
+        return self.add_operation(account_id, Income(on, amount, note))
+
+    @_locked
+    def add_operation(self, account_id: str, op: Operation) -> list[OperationRow]:
+        """Check one operation against the account history and save it."""
+        if getattr(op, "source", None) or getattr(op, "destination", None):
+            raise StorageError("Для переводов между счетами используйте add_transfer")
+        with self._tx() as c:
+            self._check_new(account_id, op)
+            op_id = self._insert(c, account_id, op)
+        return [self._get_op(op_id)]
+
+    @_locked
+    def add_transfer(self, from_id: str, to_id: str, on: date, amount: Money, note: str = "") -> list[OperationRow]:
+        if from_id == to_id:
+            raise StorageError("Нельзя перевести на тот же счёт")
+        with self._tx() as c:
+            self._check_new(from_id, Withdrawal(on, amount, to_id, note))
+            self._check_new(to_id, Deposit(on, amount, from_id, note))
+            out_id = self._insert(c, from_id, Withdrawal(on, amount, to_id, note))
+            in_id = self._insert(c, to_id, Deposit(on, amount, from_id, note))
+            c.execute("UPDATE operations SET transfer_id = ? WHERE id IN (?, ?)", (out_id, out_id, in_id))
+        return [self._get_op(out_id), self._get_op(in_id)]
+
+    @_locked
+    def delete_operation(self, op_id: int) -> None:
+        with self._tx() as c:
+            op = self._get_op(op_id)
+            if op.transfer_id is not None:
+                ids = [r["id"] for r in c.execute("SELECT id FROM operations WHERE transfer_id = ?", (op.transfer_id,))]
+            else:
+                ids = [op_id]
+            affected = {
+                r["account_id"]
+                for r in c.execute(f"SELECT account_id FROM operations WHERE id IN ({','.join('?' * len(ids))})", ids)
+            }
+            c.executemany("DELETE FROM operations WHERE id = ?", [(i,) for i in ids])
+            # Check that the remaining history is still valid (no negative balance).
+            for account_id in affected:
+                try:
+                    self._build_account(self.get_account(account_id))
+                except ValueError as e:
+                    raise StorageError(f"Нельзя удалить: баланс станет отрицательным ({e})") from e
+
+    # --- domain -------------------------------------------------------------
+
+    @_locked
+    def load_portfolio(self, name: str = "Портфель") -> Portfolio:
+        return Portfolio(name, [self._build_account(a) for a in self.list_accounts()])
+
+    @_locked
+    def ordered_operations(self) -> list[tuple[str, Operation]]:
+        """All operations of the portfolio in time order: (account_id, operation).
+
+        Inside one day the order is the order of input. For a transfer the
+        withdrawal is saved first, so it comes before the deposit.
+        """
+        rows = self._conn.execute("SELECT * FROM operations ORDER BY date, id").fetchall()
+        return [(r["account_id"], _to_domain(_op_row(r))) for r in rows]
+
+    @_locked
+    def first_operation_date(self) -> date | None:
+        r = self._conn.execute("SELECT MIN(date) AS d FROM operations").fetchone()
+        return date.fromisoformat(r["d"]) if r["d"] else None
+
+    def _build_account(self, acc: AccountRow, extra=()) -> SubAccount:
+        cls = ACCOUNT_CLASSES.get(acc.kind)
+        if cls is None:
+            raise StorageError(f"Тип счёта {acc.kind} пока не поддерживается")
+        rows = self._conn.execute(
+            "SELECT * FROM operations WHERE account_id = ? ORDER BY date, id", (acc.id,)
+        ).fetchall()
+        account = cls(acc.id, acc.name)
+        # Add all operations at once: the domain checks balances on the whole history.
+        account.add(*[_to_domain(_op_row(r)) for r in rows], *extra)
+        return account
+
+    def _check_new(self, account_id: str, op: Operation) -> None:
+        acc = self.get_account(account_id)
+        try:
+            self._build_account(acc, extra=[op])
+        except StorageError:
+            raise
+        except ValueError as e:
+            raise StorageError(_humanize(e, acc.kind)) from e
+
+    @staticmethod
+    def _insert(c: sqlite3.Connection, account_id: str, op: Operation) -> int:
+        if isinstance(op, Exchange):
+            type_, main, bought, counterparty = "exchange", op.sold, op.bought, None
+        elif isinstance(op, Deposit):
+            type_, main, bought, counterparty = "deposit", op.amount, None, op.source
+        elif isinstance(op, Withdrawal):
+            type_, main, bought, counterparty = "withdrawal", op.amount, None, op.destination
+        else:
+            type_, main, bought, counterparty = "income", op.amount, None, None
+        fee = getattr(op, "fee", None)
+        cur = c.execute(
+            "INSERT INTO operations (account_id, type, date, amount, currency, bought_amount, bought_currency,"
+            " fee_amount, fee_currency, counterparty, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                account_id,
+                type_,
+                op.date.isoformat(),
+                str(main.amount),
+                str(main.currency),
+                str(bought.amount) if bought else None,
+                str(bought.currency) if bought else None,
+                str(fee.amount) if fee else None,
+                str(fee.currency) if fee else None,
+                counterparty,
+                op.note or "",
+            ),
+        )
+        return cur.lastrowid
+
+    def _get_op(self, op_id: int) -> OperationRow:
+        r = self._conn.execute("SELECT * FROM operations WHERE id = ?", (op_id,)).fetchone()
+        if r is None:
+            raise NotFound(f"Операция {op_id} не найдена")
+        return _op_row(r)
+
+
+def _op_row(r: sqlite3.Row) -> OperationRow:
+    def dec(k):
+        return Decimal(r[k]) if r[k] is not None else None
+
+    def asset(k):
+        return normalize_asset(r[k]) if r[k] else None
+
+    return OperationRow(
+        id=r["id"],
+        account_id=r["account_id"],
+        type=r["type"],
+        date=date.fromisoformat(r["date"]),
+        amount=Decimal(r["amount"]),
+        currency=normalize_asset(r["currency"]),
+        bought_amount=dec("bought_amount"),
+        bought_currency=asset("bought_currency"),
+        fee_amount=dec("fee_amount"),
+        fee_currency=asset("fee_currency"),
+        counterparty=r["counterparty"],
+        transfer_id=r["transfer_id"],
+        note=r["note"],
+    )
+
+
+def _to_domain(op: OperationRow) -> Operation:
+    amount = Money(op.amount, op.currency)
+    fee = Money(op.fee_amount, op.fee_currency) if op.fee_amount is not None else None
+    if op.type == "deposit":
+        return Deposit(op.date, amount, op.counterparty, op.note)
+    if op.type == "withdrawal":
+        return Withdrawal(op.date, amount, op.counterparty, op.note, fee)
+    if op.type == "income":
+        return Income(op.date, amount, op.note)
+    return Exchange(op.date, amount, Money(op.bought_amount, op.bought_currency), op.note, fee)
+
+
+_KIND_NAMES = {SubAccountKind.CASH: "наличного счёта", SubAccountKind.CRYPTO: "криптосчёта"}
+
+
+def _humanize(e: ValueError, kind: SubAccountKind | None = None) -> str:
+    text = str(e)
+    where = _KIND_NAMES.get(kind, "этого счёта")
+    if text.startswith("Negative"):
+        cur = text.split()[1]
+        return f"Недостаточно средств: баланс {cur} станет отрицательным"
+    if text.startswith("Amounts must be positive"):
+        return "Сумма должна быть больше нуля"
+    if text.startswith("Exchange needs two different currencies"):
+        return "Для обмена нужны две разные валюты"
+    if text.startswith("Only fiat is allowed"):
+        return f"Для {where} доступны только RUB, USD и EUR"
+    if text.startswith("Income is not allowed"):
+        return f"Доход недоступен для {where}"
+    if text.startswith("Fees are not allowed"):
+        return f"Комиссия недоступна для {where}"
+    return text

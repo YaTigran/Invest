@@ -1,0 +1,444 @@
+// DEV-ONLY in-memory mock of the backend, for UI work without the Python
+// server. Enabled only by `npm run dev:mock` (VITE_MOCK=1 in dev mode).
+// Add `?empty` to the URL to start with no data. Numbers are fake.
+import { ApiError, setTransport, type Transport } from './client';
+import { isFiat, type Account, type Asset, type Currency, type HistoryPoint, type Kind, type NewOperation, type Operation, type ReturnData } from './types';
+import { addMonths, daysBetween, parseISO, toISO, todayISO } from '../lib/dates';
+
+let accounts: Account[] = [];
+let ops: Operation[] = [];
+let nextOp = 1;
+let nextTransfer = 1;
+let nextAcc = 1;
+
+// Fake CBR rates: RUB per unit, with slow drift by date.
+function rubPer(c: Currency, date: string): number {
+  if (c === 'RUB') return 1;
+  const t = daysBetween('2024-01-01', date);
+  const base = c === 'USD' ? 88 : 96;
+  return base + 6 * Math.sin(t / 60) + t * 0.01;
+}
+
+// Fake Binance prices in USD.
+const BASE_USD: Record<string, number> = {
+  BTC: 95000, ETH: 3400, USDT: 1, USDC: 1, SOL: 180, TON: 5.5, BNB: 650, XRP: 2.2, DOGE: 0.32, TRX: 0.25, PEPE: 0.0000123,
+};
+const STABLE = new Set(['USDT', 'USDC']);
+function priceUsd(asset: Asset, date: string): number | null {
+  const base = BASE_USD[asset];
+  if (base === undefined) return null;
+  if (STABLE.has(asset)) return 1;
+  const t = daysBetween('2024-01-01', date);
+  const seed = asset.charCodeAt(0) + asset.length * 7;
+  let p = base * (1 + 0.25 * Math.sin(t / 45 + seed) + 0.08 * Math.sin(t / 9 + seed * 2)) * (0.75 + t / 2400);
+  if (date === todayISO()) {
+    // Live price: changes every minute.
+    const minute = Math.floor(Date.now() / 60000);
+    p *= 1 + 0.004 * Math.sin(minute + seed);
+  }
+  return p;
+}
+
+function toCur(amount: number, asset: Asset, cur: Currency, date: string): number {
+  if (isFiat(asset)) return (amount * rubPer(asset, date)) / rubPer(cur, date);
+  const p = priceUsd(asset, date) ?? 0;
+  return (amount * p * rubPer('USD', date)) / rubPer(cur, date);
+}
+
+function balances(accountId: string, on: string): Record<Asset, number> {
+  const b: Record<Asset, number> = {};
+  const add = (a: Asset, v: number) => (b[a] = (b[a] ?? 0) + v);
+  for (const o of ops) {
+    if (o.account_id !== accountId || o.date > on) continue;
+    const a = parseFloat(o.amount);
+    if (o.type === 'deposit' || o.type === 'income') add(o.currency, a);
+    else if (o.type === 'withdrawal') add(o.currency, -a);
+    else {
+      add(o.currency, -a);
+      add(o.bought_currency!, parseFloat(o.bought_amount!));
+    }
+    if (o.fee_amount && o.fee_currency) add(o.fee_currency, -parseFloat(o.fee_amount));
+  }
+  for (const k of Object.keys(b)) if (Math.abs(b[k]) < 1e-12) delete b[k];
+  return b;
+}
+function value(accountId: string, on: string, cur: Currency): number {
+  const b = balances(accountId, on);
+  return Object.keys(b).reduce((s, a) => s + toCur(b[a], a, cur, on), 0);
+}
+function anyNegative(): string | null {
+  const dates = [...new Set(ops.map((o) => o.date))].sort();
+  for (const a of accounts)
+    for (const d of dates) {
+      const b = balances(a.id, d);
+      for (const k of Object.keys(b)) if (b[k] < -1e-9) return `Недостаточно средств: баланс ${k} на счёте «${a.name}» станет отрицательным на ${d}`;
+    }
+  return null;
+}
+
+const s2 = (n: number) => n.toFixed(2);
+const q8 = (n: number) => String(Number(n.toFixed(8)));
+
+interface Lot { qty: number; cost: number }
+
+/** Average-cost positions per account, in the report currency (see docs/api.md). */
+function lots(on: string, cur: Currency): Map<string, Map<Asset, Lot>> {
+  const out = new Map<string, Map<Asset, Lot>>();
+  const get = (acc: string, a: Asset) => {
+    let m = out.get(acc);
+    if (!m) out.set(acc, (m = new Map()));
+    let l = m.get(a);
+    if (!l) m.set(a, (l = { qty: 0, cost: 0 }));
+    return l;
+  };
+  const unit = (a: Asset, d: string) => toCur(1, a, cur, d);
+  const take = (l: Lot, q: number) => {
+    const avg = l.qty > 0 ? l.cost / l.qty : 0;
+    l.qty -= q;
+    l.cost -= q * avg;
+    return q * avg;
+  };
+  const moving = new Map<number, number>();
+  const sorted = [...ops].filter((o) => o.date <= on).sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.id - y.id));
+  for (const o of sorted) {
+    const a = parseFloat(o.amount);
+    const l = get(o.account_id, o.currency);
+    if (o.type === 'deposit') {
+      const moved = o.transfer_id !== null ? moving.get(o.transfer_id) : undefined;
+      l.qty += a;
+      l.cost += moved ?? a * unit(o.currency, o.date);
+    } else if (o.type === 'income') {
+      l.qty += a;
+      l.cost += a * unit(o.currency, o.date);
+    } else if (o.type === 'withdrawal') {
+      const c = take(l, a);
+      if (o.transfer_id !== null) moving.set(o.transfer_id, c);
+    } else {
+      take(l, a);
+      const b = get(o.account_id, o.bought_currency!);
+      b.qty += parseFloat(o.bought_amount!);
+      b.cost += a * unit(o.currency, o.date) + (o.fee_amount ? parseFloat(o.fee_amount) * unit(o.fee_currency!, o.date) : 0);
+    }
+    if (o.fee_amount && o.fee_currency) take(get(o.account_id, o.fee_currency), parseFloat(o.fee_amount));
+  }
+  return out;
+}
+
+function position(asset: Asset, l: Lot, on: string, cur: Currency) {
+  const value = l.qty * toCur(1, asset, cur, on);
+  const same = asset === cur;
+  const cost = same ? value : l.cost;
+  return {
+    amount: isFiat(asset) ? s2(l.qty) : q8(l.qty),
+    currency: asset,
+    value: s2(value),
+    avg_price: same || l.qty <= 0 ? null : (l.cost / l.qty).toFixed(l.cost / l.qty < 1 ? 8 : 2),
+    cost: s2(cost),
+    pnl: s2(value - cost),
+    pnl_rate: same || Math.abs(cost) < 1e-9 ? null : ((value - cost) / cost).toFixed(6),
+  };
+}
+
+function dietz(ids: string[], start: string, end: string, cur: Currency, external: boolean): ReturnData {
+  const v0 = ids.reduce((s, id) => s + value(id, start, cur), 0);
+  const v1 = ids.reduce((s, id) => s + value(id, end, cur), 0);
+  const T = Math.max(1, daysBetween(start, end));
+  let flows = 0;
+  let weighted = 0;
+  for (const o of ops) {
+    // Exchange and income are not flows (income is profit).
+    if (!ids.includes(o.account_id) || o.date <= start || o.date > end || o.type === 'exchange' || o.type === 'income') continue;
+    if (external && o.counterparty && ids.includes(o.counterparty)) continue;
+    const f = toCur(parseFloat(o.amount), o.currency, cur, o.date) * (o.type === 'deposit' ? 1 : -1);
+    flows += f;
+    weighted += f * ((T - daysBetween(start, o.date)) / T);
+  }
+  const profit = v1 - v0 - flows;
+  const denom = v0 + weighted;
+  return {
+    start_value: s2(v0),
+    end_value: s2(v1),
+    net_flows: s2(flows),
+    profit: s2(profit),
+    rate: Math.abs(denom) < 1e-9 ? null : (profit / denom).toFixed(6),
+  };
+}
+
+function byCur(ids: string[], start: string, end: string, external: boolean): Record<Currency, ReturnData> {
+  return {
+    RUB: dietz(ids, start, end, 'RUB', external),
+    USD: dietz(ids, start, end, 'USD', external),
+    EUR: dietz(ids, start, end, 'EUR', external),
+  };
+}
+
+function sortOps() {
+  ops.sort((x, y) => (x.date < y.date ? 1 : x.date > y.date ? -1 : y.id - x.id));
+}
+
+type Draft = Partial<Operation> & Pick<Operation, 'account_id' | 'type' | 'date' | 'amount' | 'currency'>;
+const blank = { bought_amount: null, bought_currency: null, fee_amount: null, fee_currency: null, counterparty: null, transfer_id: null, note: '' };
+
+function seed() {
+  const today = todayISO();
+  const mk = (name: string, kind: Kind) => {
+    const a = { id: `acc${nextAcc++}`, name, kind };
+    accounts.push(a);
+    return a.id;
+  };
+  const cash = mk('Наличные', 'cash');
+  const card = mk('Карта Т-Банк', 'cash');
+  const safe = mk('Валютная заначка', 'cash');
+  const bybit = mk('Bybit', 'crypto');
+  const ledger = mk('Ledger', 'crypto');
+  const add = (o: Draft) => ops.push({ id: nextOp++, ...blank, ...o });
+  const transfer = (from: string, to: string, date: string, amount: string, currency: Asset) => {
+    const t = nextTransfer++;
+    add({ account_id: from, type: 'withdrawal', date, amount, currency, counterparty: to, transfer_id: t });
+    add({ account_id: to, type: 'deposit', date, amount, currency, counterparty: from, transfer_id: t });
+  };
+  const d = (m: number, day = 5) => {
+    const x = parseISO(addMonths(today, -m));
+    x.setDate(Math.min(day, 28));
+    const s = toISO(x);
+    return s > today ? today : s;
+  };
+  add({ account_id: card, type: 'deposit', date: d(14), amount: '250000.00', currency: 'RUB', note: 'Стартовый остаток' });
+  add({ account_id: cash, type: 'deposit', date: d(14, 10), amount: '40000.00', currency: 'RUB' });
+  for (let m = 13; m >= 1; m--) add({ account_id: card, type: 'deposit', date: d(m), amount: '85000.00', currency: 'RUB', note: 'Зарплата' });
+  add({ account_id: card, type: 'exchange', date: d(12, 15), amount: '180000.00', currency: 'RUB', bought_amount: '2000.00', bought_currency: 'USD', note: 'Покупка долларов' });
+  transfer(card, safe, d(12, 16), '2000.00', 'USD');
+  add({ account_id: card, type: 'exchange', date: d(7, 20), amount: '200000.00', currency: 'RUB', bought_amount: '2050.00', bought_currency: 'EUR' });
+  transfer(card, safe, d(7, 21), '2050.00', 'EUR');
+  add({ account_id: card, type: 'withdrawal', date: d(4, 12), amount: '120000.00', currency: 'RUB', note: 'Отпуск' });
+  add({ account_id: cash, type: 'withdrawal', date: d(2, 3), amount: '15000.00', currency: 'RUB' });
+  // Crypto.
+  add({ account_id: bybit, type: 'deposit', date: d(10, 8), amount: '3000', currency: 'USDT', note: 'P2P' });
+  add({ account_id: bybit, type: 'exchange', date: d(10, 9), amount: '1500', currency: 'USDT', bought_amount: '0.0213', bought_currency: 'BTC', fee_amount: '0.0000213', fee_currency: 'BTC' });
+  add({ account_id: bybit, type: 'exchange', date: d(9, 14), amount: '900', currency: 'USDT', bought_amount: '0.3', bought_currency: 'ETH', fee_amount: '0.9', fee_currency: 'USDT' });
+  for (let m = 8; m >= 1; m--) add({ account_id: bybit, type: 'income', date: d(m, 1), amount: '0.00105', currency: 'ETH', note: 'Стейкинг ETH' });
+  add({ account_id: bybit, type: 'exchange', date: d(6, 18), amount: '400', currency: 'USDT', bought_amount: '62.5', bought_currency: 'TON' });
+  transfer(bybit, ledger, d(5, 22), '0.012', 'BTC');
+  add({ account_id: bybit, type: 'withdrawal', date: d(3, 7), amount: '100', currency: 'USDT', fee_amount: '1', fee_currency: 'USDT', note: 'Вывод на карту' });
+  add({ account_id: ledger, type: 'income', date: d(1, 20), amount: '15', currency: 'TON', note: 'Airdrop' });
+  sortOps();
+}
+
+function checkRules(b: NewOperation) {
+  const acc = (id: string) => {
+    const a = accounts.find((x) => x.id === id);
+    if (!a) throw new ApiError(422, 'Счёт не найден');
+    return a;
+  };
+  const assets: Asset[] = [b.currency];
+  if (b.type === 'exchange') assets.push(b.bought_currency);
+  if ((b.type === 'withdrawal' || b.type === 'exchange') && b.fee_currency) assets.push(b.fee_currency);
+  for (const a of assets) if (!isFiat(a) && priceUsd(a, todayISO()) === null) throw new ApiError(422, `Нет цены для монеты ${a}`);
+  if (b.type === 'transfer') {
+    const from = acc(b.from_account);
+    const to = acc(b.to_account);
+    if ((from.kind === 'cash' || to.kind === 'cash') && !isFiat(b.currency))
+      throw new ApiError(422, 'На счёт с наличными можно переводить только RUB, USD или EUR');
+    return;
+  }
+  const a = acc(b.account_id);
+  if (a.kind === 'cash') {
+    if (b.type === 'income') throw new ApiError(422, 'Доход можно записать только на криптосчёт');
+    if (assets.some((x) => !isFiat(x))) throw new ApiError(422, 'На счёте с наличными допустимы только RUB, USD и EUR');
+    if ((b.type === 'withdrawal' || b.type === 'exchange') && b.fee_amount) throw new ApiError(422, 'Комиссия допустима только на криптосчёте');
+  }
+}
+
+const handle = async (method: string, path: string, body: unknown): Promise<unknown> => {
+  await new Promise((r) => setTimeout(r, 250 + Math.random() * 250));
+  const url = new URL(path, 'http://x');
+  const q = (k: string) => url.searchParams.get(k) ?? undefined;
+  const p = url.pathname;
+  const cur = (q('currency') ?? 'RUB') as Currency;
+  const today = todayISO();
+
+  if (method === 'GET' && p === '/meta') {
+    const first = ops.length ? ops.map((o) => o.date).sort()[0] : null;
+    return { first_operation_date: first, today };
+  }
+  if (method === 'GET' && p === '/accounts') return accounts;
+  if (method === 'POST' && p === '/accounts') {
+    const { name, kind } = body as { name: string; kind: Kind };
+    if (kind !== 'cash' && kind !== 'crypto') throw new ApiError(422, 'Этот тип счёта пока не поддерживается');
+    const a = { id: `acc${nextAcc++}`, name, kind };
+    accounts.push(a);
+    return a;
+  }
+  let m = p.match(/^\/accounts\/(.+)$/);
+  if (m) {
+    const a = accounts.find((x) => x.id === m![1]);
+    if (!a) throw new ApiError(404, 'Счёт не найден');
+    if (method === 'PATCH') {
+      a.name = (body as { name: string }).name;
+      return a;
+    }
+    if (method === 'DELETE') {
+      if (ops.some((o) => o.account_id === a.id)) throw new ApiError(409, 'Нельзя удалить счёт, по которому есть операции. Сначала удалите операции.');
+      accounts = accounts.filter((x) => x !== a);
+      return null;
+    }
+  }
+  if (method === 'GET' && p === '/operations') {
+    const id = q('account_id');
+    return id ? ops.filter((o) => o.account_id === id) : ops;
+  }
+  if (method === 'POST' && p === '/operations') {
+    const b = body as NewOperation;
+    checkRules(b);
+    const before = ops;
+    const base = { ...blank, date: b.date, amount: b.amount, currency: b.currency, note: b.note ?? '' };
+    let created: Operation[];
+    if (b.type === 'transfer') {
+      const t = nextTransfer++;
+      created = [
+        { ...base, id: nextOp++, account_id: b.from_account, type: 'withdrawal', counterparty: b.to_account, transfer_id: t },
+        { ...base, id: nextOp++, account_id: b.to_account, type: 'deposit', counterparty: b.from_account, transfer_id: t },
+      ];
+    } else if (b.type === 'exchange') {
+      created = [
+        {
+          ...base,
+          id: nextOp++,
+          account_id: b.account_id,
+          type: 'exchange',
+          bought_amount: b.bought_amount,
+          bought_currency: b.bought_currency,
+          fee_amount: b.fee_amount ?? null,
+          fee_currency: b.fee_currency ?? null,
+        },
+      ];
+    } else if (b.type === 'withdrawal') {
+      created = [{ ...base, id: nextOp++, account_id: b.account_id, type: 'withdrawal', fee_amount: b.fee_amount ?? null, fee_currency: b.fee_currency ?? null }];
+    } else {
+      created = [{ ...base, id: nextOp++, account_id: b.account_id, type: b.type }];
+    }
+    ops = [...created, ...ops];
+    sortOps();
+    const neg = anyNegative();
+    if (neg) {
+      ops = before;
+      throw new ApiError(422, neg);
+    }
+    return created;
+  }
+  m = p.match(/^\/operations\/(\d+)$/);
+  if (m && method === 'DELETE') {
+    const id = Number(m[1]);
+    const o = ops.find((x) => x.id === id);
+    if (!o) throw new ApiError(404, 'Операция не найдена');
+    const before = ops;
+    ops = ops.filter((x) => x.id !== id && (o.transfer_id === null || x.transfer_id !== o.transfer_id));
+    if (anyNegative()) {
+      ops = before;
+      throw new ApiError(409, 'После удаления баланс станет отрицательным');
+    }
+    return null;
+  }
+  if (method === 'GET' && p === '/summary') {
+    const on = q('on') ?? today;
+    const L = lots(on, cur);
+    const all = new Map<Asset, Lot>();
+    const list = accounts.map((a) => {
+      const holdings = [...(L.get(a.id) ?? new Map<Asset, Lot>()).entries()]
+        .filter(([, l]) => Math.abs(l.qty) > 1e-12)
+        .map(([asset, l]) => {
+          const g = all.get(asset) ?? { qty: 0, cost: 0 };
+          all.set(asset, { qty: g.qty + l.qty, cost: g.cost + l.cost });
+          return position(asset, l, on, cur);
+        });
+      return { ...a, value: s2(holdings.reduce((s, h) => s + parseFloat(h.value), 0)), holdings };
+    });
+    const positions = [...all.entries()].map(([asset, l]) => position(asset, l, on, cur));
+    return { currency: cur, on, total: s2(list.reduce((s, a) => s + parseFloat(a.value), 0)), accounts: list, positions };
+  }
+  if (method === 'GET' && p === '/returns') {
+    const start = q('start')!;
+    const end = q('end')!;
+    return {
+      currency: cur,
+      start,
+      end,
+      portfolio: { ...dietz(accounts.map((a) => a.id), start, end, cur, true), by_currency: byCur(accounts.map((a) => a.id), start, end, true) },
+      accounts: accounts.map((a) => ({ ...a, ...dietz([a.id], start, end, cur, false), by_currency: byCur([a.id], start, end, false) })),
+    };
+  }
+  if (method === 'GET' && p === '/history') {
+    const start = q('start')!;
+    const end = q('end')!;
+    const n = Math.max(2, Number(q('points') ?? 60));
+    const span = daysBetween(start, end);
+    const out: HistoryPoint[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < n; i++) {
+      const dt = parseISO(start);
+      dt.setDate(dt.getDate() + Math.round((span * i) / (n - 1)));
+      const date = toISO(dt);
+      if (seen.has(date)) continue;
+      seen.add(date);
+      const acc: Record<string, string> = {};
+      let total = 0;
+      for (const a of accounts) {
+        const v = value(a.id, date, cur);
+        acc[a.id] = s2(v);
+        total += v;
+      }
+      out.push({ date, total: s2(total), accounts: acc });
+    }
+    return out;
+  }
+  if (method === 'GET' && p === '/prices') {
+    const qty: Record<string, number> = {};
+    for (const a of accounts) {
+      const b = balances(a.id, today);
+      for (const k of Object.keys(b)) if (!isFiat(k)) qty[k] = (qty[k] ?? 0) + b[k];
+    }
+    const yesterday = toISO(new Date(parseISO(today).getTime() - 86_400_000));
+    const L = lots(today, cur);
+    const costBy: Record<string, number> = {};
+    for (const m of L.values()) for (const [a, l] of m) costBy[a] = (costBy[a] ?? 0) + l.cost;
+    const minute = new Date(Math.floor(Date.now() / 60000) * 60000);
+    return {
+      currency: cur,
+      updated_at: minute.toISOString(),
+      assets: Object.keys(qty).map((asset) => {
+        const pu = priceUsd(asset, today)!;
+        const py = priceUsd(asset, yesterday)!;
+        const pc = toCur(1, asset, cur, today);
+        return {
+          asset,
+          price: s2(pc),
+          price_usd: pu.toFixed(pu < 1 ? 8 : 2),
+          change_24h: STABLE.has(asset) ? '0.0001' : ((pu - py) / py).toFixed(6),
+          quantity: q8(qty[asset]),
+          value: s2(pc * qty[asset]),
+          avg_price: qty[asset] > 0 ? (costBy[asset] / qty[asset]).toFixed(2) : null,
+          pnl: s2(pc * qty[asset] - costBy[asset]),
+          pnl_rate: costBy[asset] > 0 ? ((pc * qty[asset] - costBy[asset]) / costBy[asset]).toFixed(6) : null,
+        };
+      }),
+    };
+  }
+  if (method === 'GET' && p === '/prices/check') {
+    const asset = (q('asset') ?? '').toUpperCase();
+    const pu = priceUsd(asset, today);
+    return { asset, ok: pu !== null, price_usd: pu === null ? null : pu.toFixed(pu < 1 ? 8 : 2) };
+  }
+  throw new ApiError(404, `Mock: нет обработчика ${method} ${p}`);
+};
+
+// Return copies, like a real HTTP response (new objects on every call).
+const route: Transport = async (method, path, body) => {
+  const r = await handle(method, path, body);
+  return r === null ? null : JSON.parse(JSON.stringify(r));
+};
+
+export function installMock() {
+  if (!new URLSearchParams(window.location.search).has('empty')) seed();
+  setTransport(route);
+  console.info('[invest] Mock API is ON (dev only).');
+}

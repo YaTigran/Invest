@@ -1,0 +1,117 @@
+"""Exchange rates. The base currency is RUB: a rate is "RUB for 1 unit of currency"."""
+
+from __future__ import annotations
+
+import bisect
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable, Mapping, Protocol
+
+from invest.money import Currency, Money
+from invest.yearcache import NETWORK_ERRORS, YearSeriesCache
+
+
+class RateProvider(Protocol):
+    def rate(self, currency: Currency, on: date) -> Decimal:
+        """RUB for 1 unit of `currency` on date `on`."""
+        ...
+
+
+def convert(money: Money, to: Currency, on: date, rates: RateProvider) -> Money:
+    """Convert money to another currency through RUB at the rates of date `on`."""
+    if money.currency == to:
+        return money
+    rub = money.amount * rates.rate(money.currency, on)
+    return Money(rub / rates.rate(to, on), to)
+
+
+class StaticRateProvider:
+    """Rates from a fixed table. For a date without a rate, uses the last earlier rate.
+
+    Use it for tests and for manual rates.
+    """
+
+    def __init__(self, rates: Mapping[Currency, Mapping[date, Decimal | str | int]]):
+        self._dates: dict[Currency, list[date]] = {}
+        self._values: dict[Currency, list[Decimal]] = {}
+        for cur, by_date in rates.items():
+            items = sorted(by_date.items())
+            self._dates[cur] = [d for d, _ in items]
+            self._values[cur] = [Decimal(str(v)) for _, v in items]
+
+    def rate(self, currency: Currency, on: date) -> Decimal:
+        if currency == Currency.RUB:
+            return Decimal(1)
+        dates = self._dates.get(currency)
+        if not dates:
+            raise LookupError(f"No rates for {currency}")
+        i = bisect.bisect_right(dates, on) - 1
+        if i < 0:
+            raise LookupError(f"No rate for {currency} on or before {on}")
+        return self._values[currency][i]
+
+
+class CbrRateProvider:
+    """Official rates of the Central Bank of Russia (cbr.ru).
+
+    Downloads a whole year of rates for one currency in one request (XML_dynamic).
+    CBR publishes records only for dates when a new rate starts. For other dates
+    (weekends, holidays) the last earlier rate is in effect, so we use it.
+    Caching and the fallback for outages: see `YearSeriesCache`.
+    """
+
+    URL = "https://www.cbr.ru/scripts/XML_dynamic.asp?date_req1={:%d/%m/%Y}&date_req2={:%d/%m/%Y}&VAL_NM_RQ={}"
+    CBR_IDS = {Currency.USD: "R01235", Currency.EUR: "R01239"}
+    ATTEMPTS = 3
+
+    def __init__(
+        self,
+        cache_dir: Path | str | None = None,
+        timeout: float = 5.0,
+        today: Callable[[], date] = date.today,
+    ):
+        self._timeout = timeout
+        self._cache = YearSeriesCache(self._fetch_year, cache_dir, "cbr", today)
+
+    def rate(self, currency: Currency, on: date) -> Decimal:
+        if currency == Currency.RUB:
+            return Decimal(1)
+        if currency not in self.CBR_IDS:
+            raise LookupError(f"No CBR id for {currency}")
+        # Look in the year of `on`, then in the year before (for example, 1-9 January).
+        for day in (on, date(on.year - 1, 12, 31)):
+            value = self._cache.last_on_or_before(str(currency), day)
+            if value is not None:
+                return value
+        raise LookupError(f"Нет курса ЦБ для {currency} на {on:%d.%m.%Y}")
+
+    def _fetch_year(self, currency: str, year: int) -> dict[date, Decimal]:
+        url = self.URL.format(date(year, 1, 1), date(year, 12, 31), self.CBR_IDS[Currency(currency)])
+        req = urllib.request.Request(url, headers={"User-Agent": "invest-analytics"})
+        # cbr.ru sometimes does not answer the TLS handshake: try again a few times.
+        for attempt in range(self.ATTEMPTS):
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    return parse_cbr_dynamic_xml(resp.read())
+            except NETWORK_ERRORS:
+                if attempt == self.ATTEMPTS - 1:
+                    raise
+                time.sleep(0.5 * 2**attempt)
+        raise AssertionError("unreachable")
+
+
+def parse_cbr_dynamic_xml(data: bytes) -> dict[date, Decimal]:
+    """Parse CBR XML_dynamic response into {date: RUB per 1 unit}."""
+    root = ET.fromstring(data)
+    result: dict[date, Decimal] = {}
+    for rec in root.iter("Record"):
+        d = datetime.strptime(rec.get("Date", ""), "%d.%m.%Y").date()
+        value = rec.findtext("Value")
+        nominal = rec.findtext("Nominal") or "1"
+        if value:
+            result[d] = Decimal(value.replace(",", ".")) / Decimal(nominal)
+    return result

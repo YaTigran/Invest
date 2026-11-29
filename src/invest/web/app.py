@@ -1,0 +1,494 @@
+"""HTTP API (FastAPI). Contract: docs/api.md."""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated, Literal, Union
+from urllib.error import URLError
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import AfterValidator, BaseModel, Field, model_validator
+
+from invest.accounts import SubAccountKind
+from invest.costbasis import Position, build_cost_basis
+from invest.fx import CbrRateProvider, convert
+from invest.money import Currency, Money, is_fiat, normalize_asset
+from invest.prices import BinancePriceProvider, MarketRates
+from invest.returns import ReturnResult, calculate_return
+from invest.storage import AccountRow, NotFound, OperationRow, Storage, StorageError
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+log = logging.getLogger("invest")
+
+
+def _asset(v: str) -> str:
+    try:
+        return normalize_asset(v)
+    except ValueError:
+        raise ValueError("Код актива: 2–15 латинских букв или цифр, например BTC") from None
+
+
+AssetCode = Annotated[str, AfterValidator(_asset)]
+
+# --- request models -----------------------------------------------------------
+
+
+class AccountCreate(BaseModel):
+    name: str
+    kind: SubAccountKind
+
+
+class AccountRename(BaseModel):
+    name: str
+
+
+class _OpBase(BaseModel):
+    date: date
+    amount: Decimal = Field(gt=0)
+    currency: AssetCode
+    note: str = ""
+
+
+class _WithFee(BaseModel):
+    fee_amount: Decimal | None = Field(default=None, gt=0)
+    fee_currency: AssetCode | None = None
+
+    @model_validator(mode="after")
+    def _fee_pair(self):
+        if (self.fee_amount is None) != (self.fee_currency is None):
+            raise ValueError("Укажите и сумму, и валюту комиссии")
+        return self
+
+    def fee(self) -> Money | None:
+        return Money(self.fee_amount, self.fee_currency) if self.fee_amount is not None else None
+
+
+class DepositIn(_OpBase):
+    type: Literal["deposit"]
+    account_id: str
+
+
+class WithdrawalIn(_OpBase, _WithFee):
+    type: Literal["withdrawal"]
+    account_id: str
+
+
+class ExchangeIn(_OpBase, _WithFee):
+    type: Literal["exchange"]
+    account_id: str
+    bought_amount: Decimal = Field(gt=0)
+    bought_currency: AssetCode
+
+
+class IncomeIn(_OpBase):
+    type: Literal["income"]
+    account_id: str
+
+
+class TransferIn(_OpBase):
+    type: Literal["transfer"]
+    from_account: str
+    to_account: str
+
+
+OperationIn = Annotated[
+    Union[DepositIn, WithdrawalIn, ExchangeIn, IncomeIn, TransferIn], Field(discriminator="type")
+]
+
+
+# --- serialisation ------------------------------------------------------------
+
+
+def _s(x: Decimal) -> str:
+    """Analytics value: rounded to 0.01, plain string without exponent."""
+    return format(x.quantize(Decimal("0.01")), "f")
+
+
+def _raw(x: Decimal) -> str:
+    """Quantity as is, plain string without exponent and without trailing zeros."""
+    if x == x.to_integral_value():
+        return format(x.quantize(Decimal(1)), "f")
+    return format(x.normalize(), "f")
+
+
+def _account(a: AccountRow) -> dict:
+    return {"id": a.id, "name": a.name, "kind": a.kind.value}
+
+
+def _operation(o: OperationRow) -> dict:
+    return {
+        "id": o.id,
+        "account_id": o.account_id,
+        "type": o.type,
+        "date": o.date.isoformat(),
+        "amount": _raw(o.amount),
+        "currency": str(o.currency),
+        "bought_amount": _raw(o.bought_amount) if o.bought_amount is not None else None,
+        "bought_currency": str(o.bought_currency) if o.bought_currency else None,
+        "fee_amount": _raw(o.fee_amount) if o.fee_amount is not None else None,
+        "fee_currency": str(o.fee_currency) if o.fee_currency else None,
+        "counterparty": o.counterparty,
+        "transfer_id": o.transfer_id,
+        "note": o.note,
+    }
+
+
+def _return(r: ReturnResult) -> dict:
+    return {
+        "start_value": _s(r.start_value.amount),
+        "end_value": _s(r.end_value.amount),
+        "net_flows": _s(r.net_flows.amount),
+        "profit": _s(r.profit.amount),
+        "rate": str(r.rate.quantize(Decimal("0.000001"))) if r.rate is not None else None,
+    }
+
+
+def _position(asset: str, quantity: Decimal, value: Decimal, lot: Position, currency: Currency) -> dict:
+    """Position with average purchase price (FIFO lots that are left) and unrealised profit."""
+    if asset == currency:
+        avg, cost = None, value  # RUB in RUB: no price, no profit
+    else:
+        avg = lot.avg_price(currency)
+        cost = avg * quantity if avg is not None else Decimal(0)
+    pnl = value - cost
+    return {
+        "amount": _raw(quantity),
+        "currency": str(asset),
+        "value": _s(value),
+        "avg_price": _price(avg) if avg is not None else None,
+        "cost": _s(cost),
+        "pnl": _s(pnl),
+        "pnl_rate": str((pnl / cost).quantize(Decimal("0.000001"))) if cost > 0 else None,
+    }
+
+
+def _price(x: Decimal) -> str:
+    """Price of 1 unit: 2 digits for usual prices, more for small ones (1 RUB = 0.0108 USD)."""
+    if abs(x) >= 1:
+        return format(x.quantize(Decimal("0.01")), "f")
+    return format(x.quantize(Decimal("0.00000001")).normalize(), "f")
+
+
+def _spread_dates(start: date, end: date, points: int) -> list[date]:
+    days = (end - start).days
+    if days <= 0:
+        return [end]
+    if days + 1 <= points:
+        return [start + timedelta(days=i) for i in range(days + 1)]
+    step = days / (points - 1)
+    result = sorted({start + timedelta(days=round(i * step)) for i in range(points)})
+    result[-1] = end
+    return result
+
+
+# --- app ----------------------------------------------------------------------
+
+
+class PriceWarmer:
+    """Background thread: keeps today's CBR rates and live crypto prices fresh.
+
+    Runs at start and then every `interval` seconds, so API requests read warm caches
+    and do not wait for cbr.ru / Binance.
+    """
+
+    def __init__(self, storage: Storage, rates: MarketRates, interval: float = 60.0):
+        self._storage = storage
+        self._rates = rates
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="price-warmer", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def warm_once(self) -> None:
+        today = date.today()
+        for cur in (Currency.USD, Currency.EUR):
+            self._rates.fiat.rate(cur, today)
+        assets = {
+            m.currency
+            for sub in self._storage.load_portfolio().sub_accounts
+            for m in sub.holdings(today)
+            if not is_fiat(m.currency)
+        }
+        for asset in sorted(assets):
+            self._rates.crypto.live(asset)
+            # Daily closes of the current year (for charts); loaded once per day.
+            self._rates.crypto.price_usd(asset, today - timedelta(days=1))
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.warm_once()
+            except Exception as e:  # never let the thread die; the next round tries again
+                log.warning("price warmer: %s", e)
+            self._stop.wait(self._interval)
+
+
+def create_app(
+    storage: Storage | None = None,
+    rates: MarketRates | None = None,
+    frontend_dist: Path | None = None,
+    warm_prices: bool = True,
+) -> FastAPI:
+    data_dir = Path(os.environ.get("INVEST_DATA_DIR", REPO_ROOT / "data"))
+    storage = storage or Storage(data_dir / "invest.db")
+    rates = rates or MarketRates(
+        fiat=CbrRateProvider(cache_dir=data_dir / "cbr_cache"),
+        crypto=BinancePriceProvider(cache_dir=data_dir / "price_cache"),
+    )
+    if frontend_dist is None:
+        frontend_dist = Path(os.environ.get("INVEST_FRONTEND_DIST", REPO_ROOT / "frontend" / "dist"))
+
+    warmer = PriceWarmer(storage, rates) if warm_prices else None
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if warmer:
+            warmer.start()
+        yield
+        if warmer:
+            warmer.stop()
+
+    app = FastAPI(title="Invest", docs_url="/api/docs", openapi_url="/api/openapi.json", lifespan=lifespan)
+    app.state.storage = storage
+    app.state.rates = rates
+
+    @app.exception_handler(NotFound)
+    async def _not_found(_: Request, e: NotFound):
+        return JSONResponse(status_code=404, content={"detail": str(e.args[0]) if e.args else "Не найдено"})
+
+    @app.exception_handler(URLError)
+    async def _source_unavailable(_: Request, e: URLError):
+        return JSONResponse(status_code=502, content={"detail": f"Не удалось получить курсы или цены: {e.reason}"})
+
+    @app.exception_handler(LookupError)
+    async def _no_rate(_: Request, e: LookupError):
+        return JSONResponse(status_code=422, content={"detail": str(e.args[0]) if e.args else str(e)})
+
+    def business(status: int, e: StorageError) -> HTTPException:
+        return HTTPException(status_code=status, detail=str(e))
+
+    def check_prices(on: date, *assets: str | None) -> None:
+        """Fail early (422) if there is no price for a crypto asset on the date."""
+        for a in assets:
+            if a and not is_fiat(a):
+                rates.crypto.price_usd(a, min(on, date.today()))
+
+    # --- accounts ---
+
+    @app.get("/api/accounts")
+    def list_accounts() -> list[dict]:
+        return [_account(a) for a in storage.list_accounts()]
+
+    @app.post("/api/accounts", status_code=201)
+    def create_account(body: AccountCreate) -> dict:
+        try:
+            return _account(storage.create_account(body.name, body.kind))
+        except StorageError as e:
+            raise business(422, e)
+
+    @app.patch("/api/accounts/{account_id}")
+    def rename_account(account_id: str, body: AccountRename) -> dict:
+        try:
+            return _account(storage.rename_account(account_id, body.name))
+        except StorageError as e:
+            raise business(422, e)
+
+    @app.delete("/api/accounts/{account_id}", status_code=204)
+    def delete_account(account_id: str) -> Response:
+        try:
+            storage.delete_account(account_id)
+        except StorageError as e:
+            raise business(409, e)
+        return Response(status_code=204)
+
+    # --- operations ---
+
+    @app.get("/api/operations")
+    def list_operations(account_id: str | None = None) -> list[dict]:
+        if account_id is not None:
+            storage.get_account(account_id)
+        return [_operation(o) for o in storage.list_operations(account_id)]
+
+    @app.post("/api/operations", status_code=201)
+    def create_operation(body: OperationIn) -> list[dict]:
+        money = Money(body.amount, body.currency)
+        try:
+            if isinstance(body, DepositIn):
+                check_prices(body.date, body.currency)
+                rows = storage.add_deposit(body.account_id, body.date, money, body.note)
+            elif isinstance(body, WithdrawalIn):
+                check_prices(body.date, body.currency, body.fee_currency)
+                rows = storage.add_withdrawal(body.account_id, body.date, money, body.note, body.fee())
+            elif isinstance(body, ExchangeIn):
+                check_prices(body.date, body.currency, body.bought_currency, body.fee_currency)
+                bought = Money(body.bought_amount, body.bought_currency)
+                rows = storage.add_exchange(body.account_id, body.date, money, bought, body.note, body.fee())
+            elif isinstance(body, IncomeIn):
+                check_prices(body.date, body.currency)
+                rows = storage.add_income(body.account_id, body.date, money, body.note)
+            else:
+                check_prices(body.date, body.currency)
+                rows = storage.add_transfer(body.from_account, body.to_account, body.date, money, body.note)
+        except StorageError as e:
+            raise business(422, e)
+        return [_operation(o) for o in rows]
+
+    @app.delete("/api/operations/{op_id}", status_code=204)
+    def delete_operation(op_id: int) -> Response:
+        try:
+            storage.delete_operation(op_id)
+        except StorageError as e:
+            raise business(409, e)
+        return Response(status_code=204)
+
+    # --- analytics ---
+
+    @app.get("/api/summary")
+    def summary(currency: Currency = Currency.RUB, on: date | None = None) -> dict:
+        on = on or date.today()
+        portfolio = storage.load_portfolio()
+        cb = build_cost_basis(storage.ordered_operations(), on, rates)
+        accounts = []
+        total = Money.zero(currency)
+        by_asset: dict[str, tuple[Decimal, Decimal]] = {}  # asset -> (quantity, value)
+        for sub in portfolio.sub_accounts:
+            holdings = []
+            value = Money.zero(currency)
+            for m in sub.holdings(on):
+                v = convert(m, currency, on, rates).amount
+                value += Money(v, currency)
+                holdings.append(_position(m.currency, m.amount, v, cb.position(sub.id, m.currency), currency))
+                q, tv = by_asset.get(m.currency, (Decimal(0), Decimal(0)))
+                by_asset[m.currency] = (q + m.amount, tv + v)
+            total += value
+            accounts.append(
+                {"id": sub.id, "name": sub.name, "kind": sub.kind.value, "value": _s(value.amount), "holdings": holdings}
+            )
+        positions = [
+            _position(asset, q, v, cb.total(asset), currency)
+            for asset, (q, v) in sorted(by_asset.items(), key=lambda kv: -kv[1][1])
+        ]
+        return {
+            "currency": currency.value,
+            "on": on.isoformat(),
+            "total": _s(total.amount),
+            "accounts": accounts,
+            "positions": positions,
+        }
+
+    @app.get("/api/returns")
+    def returns(currency: Currency, start: date, end: date) -> dict:
+        if end < start:
+            raise HTTPException(422, "Дата окончания должна быть не раньше даты начала")
+        portfolio = storage.load_portfolio()
+        # The period includes the start day: the start value is at the end of the day
+        # before, so deposits made on `start` are flows (not a part of the start value).
+        before = start - timedelta(days=1)
+
+        def all_currencies(source) -> dict:
+            by_cur = {c.value: _return(calculate_return(source, before, end, c, rates)) for c in Currency}
+            return {**by_cur[currency.value], "by_currency": by_cur}
+
+        return {
+            "currency": currency.value,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "portfolio": all_currencies(portfolio),
+            "accounts": [
+                {"id": s.id, "name": s.name, "kind": s.kind.value, **all_currencies(s)} for s in portfolio.sub_accounts
+            ],
+        }
+
+    @app.get("/api/history")
+    def history(currency: Currency, start: date, end: date, points: int = Query(60, ge=2, le=500)) -> list[dict]:
+        if end < start:
+            raise HTTPException(422, "Дата окончания должна быть не раньше даты начала")
+        portfolio = storage.load_portfolio()
+        result = []
+        for d in _spread_dates(start, end, points):
+            values = {s.id: s.value(d, currency, rates).amount for s in portfolio.sub_accounts}
+            result.append(
+                {
+                    "date": d.isoformat(),
+                    "total": _s(sum(values.values(), Decimal(0))),
+                    "accounts": {k: _s(v) for k, v in values.items()},
+                }
+            )
+        return result
+
+    # --- prices ---
+
+    @app.get("/api/prices")
+    def prices(currency: Currency = Currency.RUB) -> dict:
+        today = date.today()
+        quantities: dict[str, Decimal] = {}
+        for sub in storage.load_portfolio().sub_accounts:
+            for m in sub.holdings(today):
+                if not is_fiat(m.currency):
+                    quantities[m.currency] = quantities.get(m.currency, Decimal(0)) + m.amount
+        usd_rate = convert(Money(1, Currency.USD), currency, today, rates.fiat).amount
+        cb = build_cost_basis(storage.ordered_operations(), today, rates)
+        assets = []
+        oldest: datetime | None = None
+        for asset in sorted(quantities):
+            live = rates.crypto.live(asset)
+            oldest = live.fetched_at if oldest is None else min(oldest, live.fetched_at)
+            price = live.price_usd * usd_rate
+            assets.append(
+                {
+                    "asset": asset,
+                    "price": _s(price),
+                    "price_usd": _raw(live.price_usd),
+                    "change_24h": str(live.change_24h.quantize(Decimal("0.0001"))) if live.change_24h is not None else None,
+                    **{
+                        k: v
+                        for k, v in _position(asset, quantities[asset], price * quantities[asset], cb.total(asset), currency).items()
+                        if k in ("avg_price", "pnl", "pnl_rate")
+                    },
+                    "quantity": _raw(quantities[asset]),
+                    "value": _s(price * quantities[asset]),
+                }
+            )
+        updated = oldest or datetime.now(timezone.utc)
+        return {"currency": currency.value, "updated_at": updated.isoformat(), "assets": assets}
+
+    @app.get("/api/prices/check")
+    def check_price(asset: str) -> dict:
+        try:
+            code = normalize_asset(asset)
+        except ValueError:
+            return {"asset": asset.strip().upper(), "ok": False, "price_usd": None}
+        if is_fiat(code):
+            return {"asset": str(code), "ok": True, "price_usd": None}
+        price = rates.crypto.check(code)
+        return {"asset": code, "ok": price is not None, "price_usd": _raw(price) if price is not None else None}
+
+    @app.get("/api/meta")
+    def meta() -> dict:
+        first = storage.first_operation_date()
+        return {"first_operation_date": first.isoformat() if first else None, "today": date.today().isoformat()}
+
+    # --- frontend ---
+
+    if frontend_dist.is_dir():
+        app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
+    else:
+
+        @app.get("/")
+        def no_frontend() -> dict:
+            return {"detail": "Frontend is not built. Run: cd frontend && npm install && npm run build"}
+
+    return app
