@@ -483,6 +483,15 @@ def create_app(
 
     # --- frontend ---
 
+    @app.middleware("http")
+    async def _no_cache_html(request: Request, call_next):
+        # index.html must always be fresh: after a new build it points to new asset files.
+        # Files in /assets have a hash in the name, so the browser may cache them.
+        response = await call_next(request)
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     if frontend_dist.is_dir():
         app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
     else:

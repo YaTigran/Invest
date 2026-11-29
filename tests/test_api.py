@@ -198,3 +198,13 @@ def test_returns_by_currency_and_positions(client):
 
     s_usd = client.get("/api/summary?currency=USD&on=2024-01-21").json()
     assert s_usd["positions"][0]["avg_price"] is None  # USD in USD
+
+
+def test_index_html_is_not_cached(tmp_path):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>")
+    (dist / "assets" / "app-abc123.js").write_text("1")
+    c = TestClient(create_app(storage=Storage(":memory:"), rates=RATES, frontend_dist=dist, warm_prices=False))
+    assert c.get("/").headers["cache-control"] == "no-cache"
+    assert "cache-control" not in c.get("/assets/app-abc123.js").headers
