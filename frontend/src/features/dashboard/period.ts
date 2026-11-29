@@ -7,7 +7,7 @@ export const PRESETS: { value: Preset; label: string }[] = [
   { value: '1m', label: '1М' },
   { value: '3m', label: '3М' },
   { value: '6m', label: '6М' },
-  { value: 'ytd', label: 'YTD' },
+  { value: 'ytd', label: 'С начала года' },
   { value: '1y', label: '1Г' },
   { value: 'all', label: 'Всё' },
 ];
