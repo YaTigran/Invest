@@ -208,3 +208,69 @@ def test_index_html_is_not_cached(tmp_path):
     c = TestClient(create_app(storage=Storage(":memory:"), rates=RATES, frontend_dist=dist, warm_prices=False))
     assert c.get("/").headers["cache-control"] == "no-cache"
     assert "cache-control" not in c.get("/assets/app-abc123.js").headers
+
+
+def test_update_operation_keeps_id_and_day_order(client):
+    a = new_account(client)
+    dep = op(client, type="deposit", account_id=a, date="2024-01-01", amount="9000", currency="RUB").json()[0]
+    ex = op(client, type="exchange", account_id=a, date="2024-01-01", amount="9000", currency="RUB",
+            bought_amount="100", bought_currency="USD").json()[0]
+
+    # Same day, more money: the deposit must stay before the exchange.
+    r = client.put(f"/api/operations/{dep['id']}", json={
+        "type": "deposit", "account_id": a, "date": "2024-01-01", "amount": "10000", "currency": "RUB", "note": "зп"})
+    assert r.status_code == 200, r.text
+    assert r.json()[0]["id"] == dep["id"] and r.json()[0]["amount"] == "10000" and r.json()[0]["note"] == "зп"
+
+    # Move the exchange to another date.
+    r = client.put(f"/api/operations/{ex['id']}", json={
+        "type": "exchange", "account_id": a, "date": "2024-01-11", "amount": "9000", "currency": "RUB",
+        "bought_amount": "95", "bought_currency": "USD"})
+    assert r.status_code == 200
+    holdings = client.get("/api/summary?currency=RUB&on=2024-01-21").json()["accounts"][0]["holdings"]
+    assert {h["currency"]: h["amount"] for h in holdings} == {"RUB": "1000", "USD": "95"}
+
+
+def test_update_operation_rejects_negative_balance_and_keeps_old(client):
+    a = new_account(client)
+    dep = op(client, type="deposit", account_id=a, date="2024-01-01", amount="100", currency="USD").json()[0]
+    op(client, type="withdrawal", account_id=a, date="2024-01-05", amount="80", currency="USD")
+    r = client.put(f"/api/operations/{dep['id']}", json={
+        "type": "deposit", "account_id": a, "date": "2024-01-01", "amount": "50", "currency": "USD"})
+    assert r.status_code == 422 and "Недостаточно средств" in r.json()["detail"]
+    assert [o["amount"] for o in client.get("/api/operations").json() if o["type"] == "deposit"] == ["100"]
+
+    # Kind rules are checked too.
+    r = client.put(f"/api/operations/{dep['id']}", json={
+        "type": "income", "account_id": a, "date": "2024-01-01", "amount": "100", "currency": "USD"})
+    assert r.status_code == 422
+
+
+def test_update_transfer_changes_both_sides(client):
+    a = new_account(client, "Дома")
+    b = new_account(client, "Сейф")
+    c = new_account(client, "Карман")
+    op(client, type="deposit", account_id=a, date="2024-01-01", amount="1000", currency="USD")
+    out, inc = op(client, type="transfer", from_account=a, to_account=b, date="2024-01-11",
+                  amount="400", currency="USD").json()
+
+    r = client.put(f"/api/operations/{inc['id']}", json={
+        "type": "transfer", "from_account": a, "to_account": c, "date": "2024-01-12", "amount": "300", "currency": "USD"})
+    assert r.status_code == 200, r.text
+    new_out, new_inc = r.json()
+    assert (new_out["id"], new_inc["id"]) == (out["id"], inc["id"])
+    assert new_out["counterparty"] == c and new_inc["account_id"] == c and new_inc["amount"] == "300"
+    assert new_out["transfer_id"] == new_inc["transfer_id"]
+    s = {x["id"]: x for x in client.get("/api/summary?currency=USD&on=2024-01-21").json()["accounts"]}
+    assert (s[a]["value"], s[b]["value"], s[c]["value"]) == ("700.00", "0.00", "300.00")
+
+    # A transfer cannot become a simple operation and the other way round.
+    r = client.put(f"/api/operations/{out['id']}", json={
+        "type": "withdrawal", "account_id": a, "date": "2024-01-12", "amount": "1", "currency": "USD"})
+    assert r.status_code == 422
+    dep = client.get(f"/api/operations?account_id={a}").json()[-1]
+    r = client.put(f"/api/operations/{dep['id']}", json={
+        "type": "transfer", "from_account": a, "to_account": b, "date": "2024-01-01", "amount": "1", "currency": "USD"})
+    assert r.status_code == 422
+    assert client.put("/api/operations/999", json={
+        "type": "deposit", "account_id": a, "date": "2024-01-01", "amount": "1", "currency": "USD"}).status_code == 404

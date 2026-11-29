@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { Row } from '../features/operations/rows';
 import { api } from '../api/client';
 import type { Account, Currency, Meta } from '../api/types';
 import { assignSlots } from './colors';
@@ -25,10 +26,14 @@ interface AppState {
   /** Global dialogs. */
   createAccountOpen: boolean;
   setCreateAccountOpen: (v: boolean) => void;
-  addOperation: { open: boolean; accountId?: string };
+  addOperation: OperationDialogState;
   openAddOperation: (accountId?: string) => void;
+  /** Open the operation dialog to change an existing operation (a table row). */
+  openEditOperation: (row: Row) => void;
   closeAddOperation: () => void;
 }
+
+export type OperationDialogState = { open: boolean; accountId?: string; edit?: Row };
 
 const Ctx = createContext<AppState | null>(null);
 
@@ -41,7 +46,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [theme, setTheme] = useState<Theme>(() => (readLS('invest.theme') === 'light' ? 'light' : 'dark'));
   const [version, setVersion] = useState(0);
   const [createAccountOpen, setCreateAccountOpen] = useState(false);
-  const [addOperation, setAddOperation] = useState<{ open: boolean; accountId?: string }>({ open: false });
+  const [addOperation, setAddOperation] = useState<OperationDialogState>({ open: false });
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -75,6 +80,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setCreateAccountOpen,
     addOperation,
     openAddOperation: (accountId) => setAddOperation({ open: true, accountId }),
+    openEditOperation: (row) => setAddOperation({ open: true, edit: row }),
     closeAddOperation: () => setAddOperation((s) => ({ ...s, open: false })),
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

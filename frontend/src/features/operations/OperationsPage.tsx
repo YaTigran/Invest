@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
-import { ArrowDownLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Coins, Plus, Receipt, RefreshCw, ShoppingCart, BadgeDollarSign, Trash2, type LucideIcon } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Coins, Pencil, Plus, Receipt, RefreshCw, ShoppingCart, BadgeDollarSign, Trash2, type LucideIcon } from 'lucide-react';
 import { api } from '../../api/client';
 import type { Operation } from '../../api/types';
 import { EmptyState } from '../../components/EmptyState';
@@ -47,7 +47,7 @@ interface Props {
 }
 
 export function OperationsPage({ filter, setFilter }: Props) {
-  const { accounts, version, bump, openAddOperation, setCreateAccountOpen } = useApp();
+  const { accounts, version, bump, openAddOperation, openEditOperation, setCreateAccountOpen } = useApp();
   const toast = useToast();
   const [deleting, setDeleting] = useState<Row | null>(null);
 
@@ -132,12 +132,12 @@ export function OperationsPage({ filter, setFilter }: Props) {
                 <th className="px-4 py-2.5 text-left font-medium">Счёт</th>
                 <th className="px-4 py-2.5 text-right font-medium">Сумма</th>
                 <th className="px-4 py-2.5 text-left font-medium">Комментарий</th>
-                <th className="w-14 py-2.5 pr-4" />
+                <th className="w-24 py-2.5 pr-4" />
               </tr>
             </thead>
             <tbody>
               {rows.map((r) => (
-                <OperationRow key={r.kind === 'single' ? r.op.id : `t${r.id}`} row={r} onDelete={() => setDeleting(r)} />
+                <OperationRow key={r.kind === 'single' ? r.op.id : `t${r.id}`} row={r} onEdit={() => openEditOperation(r)} onDelete={() => setDeleting(r)} />
               ))}
             </tbody>
           </table>
@@ -170,7 +170,7 @@ function Fee({ op }: { op: Operation }) {
   return <span className="num mt-0.5 text-xs text-subtle">комиссия {assetAmount(op.fee_amount, op.fee_currency)}</span>;
 }
 
-function OperationRow({ row, onDelete }: { row: Row; onDelete: () => void }) {
+function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void; onDelete: () => void }) {
   const { accounts } = useApp();
   const date = row.kind === 'single' ? row.op.date : row.date;
   const note = row.kind === 'single' ? row.op.note : row.note;
@@ -254,7 +254,17 @@ function OperationRow({ row, onDelete }: { row: Row; onDelete: () => void }) {
       <td className="max-w-[240px] truncate px-4 py-3 text-muted" title={note || undefined}>
         {note || <span className="text-subtle">—</span>}
       </td>
-      <td className="py-3 pr-4 text-right">
+      <td className="whitespace-nowrap py-3 pr-4 text-right">
+        <Button
+          size="icon"
+          variant="ghost"
+          aria-label="Изменить"
+          title="Изменить"
+          onClick={onEdit}
+          className="opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100"
+        >
+          <Pencil className="h-4 w-4" />
+        </Button>
         <Button
           size="icon"
           variant="ghost"

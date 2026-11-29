@@ -79,6 +79,13 @@ interface ReturnData {
   `currency` / `bought_currency` / `fee_currency` are assets. `fee_amount` and `fee_currency` go together.
   422 if a balance becomes negative, the asset is not allowed for the account kind,
   there is no price for a crypto symbol (unknown coin), or data is not valid.
+- `PUT /api/operations/{id}` → 200 `Operation[]`. Body: the same as for POST. Replaces the operation;
+  its id stays, so the order of operations inside a day does not change.
+  - A simple operation (deposit / withdrawal / exchange / income) can change its type, account,
+    date, amounts and note, but cannot become a transfer.
+  - A transfer is changed with a `transfer` body; `{id}` can be either side; both sides change.
+  422 for the same reasons as POST (the whole history of the old and new accounts is checked);
+  nothing is saved on error.
 - `DELETE /api/operations/{id}` → 204. Deletes both sides of a transfer. 409 if a balance becomes negative after delete.
 
 ### Analytics

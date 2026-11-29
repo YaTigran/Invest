@@ -280,6 +280,55 @@ class Storage:
         return [self._get_op(out_id), self._get_op(in_id)]
 
     @_locked
+    def update_operation(self, op_id: int, account_id: str, op: Operation) -> list[OperationRow]:
+        """Replace a simple operation (not a transfer). The id stays, so the order
+        of operations inside a day does not change."""
+        with self._tx() as c:
+            old = self._get_op(op_id)
+            if old.transfer_id is not None:
+                raise StorageError("Это перевод между счетами: измените его как перевод")
+            if getattr(op, "source", None) or getattr(op, "destination", None):
+                raise StorageError("Операцию нельзя превратить в перевод: удалите её и создайте перевод")
+            self.get_account(account_id)
+            self._update(c, op_id, account_id, op)
+            self._check_accounts({old.account_id, account_id})
+        return [self._get_op(op_id)]
+
+    @_locked
+    def update_transfer(
+        self, op_id: int, from_id: str, to_id: str, on: date, amount: Money, note: str = ""
+    ) -> list[OperationRow]:
+        """Replace both sides of a transfer. `op_id` is the id of either side."""
+        if from_id == to_id:
+            raise StorageError("Нельзя перевести на тот же счёт")
+        with self._tx() as c:
+            old = self._get_op(op_id)
+            if old.transfer_id is None:
+                raise StorageError("Это не перевод: перевод можно создать только новой операцией")
+            sides = {r.type: r for r in (self._get_op(i) for i in self._transfer_ids(old.transfer_id))}
+            out, inc = sides["withdrawal"], sides["deposit"]
+            self.get_account(from_id)
+            self.get_account(to_id)
+            self._update(c, out.id, from_id, Withdrawal(on, amount, to_id, note))
+            self._update(c, inc.id, to_id, Deposit(on, amount, from_id, note))
+            self._check_accounts({out.account_id, inc.account_id, from_id, to_id})
+        return [self._get_op(out.id), self._get_op(inc.id)]
+
+    def _transfer_ids(self, transfer_id: int) -> list[int]:
+        return [r["id"] for r in self._conn.execute("SELECT id FROM operations WHERE transfer_id = ?", (transfer_id,))]
+
+    def _check_accounts(self, account_ids: set[str]) -> None:
+        """Check the whole history of the accounts; raise StorageError (and roll back) if it breaks."""
+        for account_id in account_ids:
+            acc = self.get_account(account_id)
+            try:
+                self._build_account(acc)
+            except StorageError:
+                raise
+            except ValueError as e:
+                raise StorageError(_humanize(e, acc.kind)) from e
+
+    @_locked
     def delete_operation(self, op_id: int) -> None:
         with self._tx() as c:
             op = self._get_op(op_id)
@@ -341,8 +390,14 @@ class Storage:
         except ValueError as e:
             raise StorageError(_humanize(e, acc.kind)) from e
 
+    _COLUMNS = (
+        "account_id", "type", "date", "amount", "currency", "bought_amount", "bought_currency",
+        "fee_amount", "fee_currency", "counterparty", "note",
+    )
+
     @staticmethod
-    def _insert(c: sqlite3.Connection, account_id: str, op: Operation) -> int:
+    def _row_values(account_id: str, op: Operation) -> tuple:
+        """Column values (in `_COLUMNS` order) for a domain operation."""
         if isinstance(op, Exchange):
             type_, main, bought, counterparty = "exchange", op.sold, op.bought, None
         elif isinstance(op, Deposit):
@@ -352,24 +407,31 @@ class Storage:
         else:
             type_, main, bought, counterparty = "income", op.amount, None, None
         fee = getattr(op, "fee", None)
-        cur = c.execute(
-            "INSERT INTO operations (account_id, type, date, amount, currency, bought_amount, bought_currency,"
-            " fee_amount, fee_currency, counterparty, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                account_id,
-                type_,
-                op.date.isoformat(),
-                str(main.amount),
-                str(main.currency),
-                str(bought.amount) if bought else None,
-                str(bought.currency) if bought else None,
-                str(fee.amount) if fee else None,
-                str(fee.currency) if fee else None,
-                counterparty,
-                op.note or "",
-            ),
+        return (
+            account_id,
+            type_,
+            op.date.isoformat(),
+            str(main.amount),
+            str(main.currency),
+            str(bought.amount) if bought else None,
+            str(bought.currency) if bought else None,
+            str(fee.amount) if fee else None,
+            str(fee.currency) if fee else None,
+            counterparty,
+            op.note or "",
         )
+
+    @classmethod
+    def _insert(cls, c: sqlite3.Connection, account_id: str, op: Operation) -> int:
+        cols = ", ".join(cls._COLUMNS)
+        marks = ", ".join("?" * len(cls._COLUMNS))
+        cur = c.execute(f"INSERT INTO operations ({cols}) VALUES ({marks})", cls._row_values(account_id, op))
         return cur.lastrowid
+
+    @classmethod
+    def _update(cls, c: sqlite3.Connection, op_id: int, account_id: str, op: Operation) -> None:
+        sets = ", ".join(f"{col} = ?" for col in cls._COLUMNS)
+        c.execute(f"UPDATE operations SET {sets} WHERE id = ?", (*cls._row_values(account_id, op), op_id))
 
     def _get_op(self, op_id: int) -> OperationRow:
         r = self._conn.execute("SELECT * FROM operations WHERE id = ?", (op_id,)).fetchone()

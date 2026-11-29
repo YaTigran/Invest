@@ -152,6 +152,8 @@ export function OperationDialog() {
   const [error, setError] = useState<string | null>(null);
   const [touched, setTouched] = useState(false);
 
+  const editing = addOperation.edit;
+  const editId = editing ? (editing.kind === 'transfer' ? editing.id : editing.op.id) : null;
   const account = list.find((a) => a.id === accountId);
   const target = list.find((a) => a.id === toId);
   const isCrypto = account?.kind === 'crypto';
@@ -178,6 +180,38 @@ export function OperationDialog() {
     } else {
       setAsset('RUB');
       setBoughtAsset('USD');
+    }
+    const ed = addOperation.edit;
+    if (ed) {
+      // Change an existing operation: fill the form with its values.
+      const show = (v: string | null | undefined) => (v ? v.replace('.', ',') : '');
+      if (ed.kind === 'transfer') {
+        const side = ed.from ?? ed.to!;
+        setTab('transfer');
+        setAccountId(ed.from?.account_id ?? side.counterparty ?? '');
+        setToId(ed.to?.account_id ?? side.counterparty ?? '');
+        setDate(side.date);
+        setAmount(show(side.amount));
+        setAsset(side.currency);
+        setNote(ed.note);
+      } else {
+        const op = ed.op;
+        setTab(op.type);
+        setAccountId(op.account_id);
+        setDate(op.date);
+        setAmount(show(op.amount));
+        setAsset(op.currency);
+        if (op.bought_currency) {
+          setBought(show(op.bought_amount));
+          setBoughtAsset(op.bought_currency);
+        }
+        if (op.fee_currency) {
+          setFeeOn(true);
+          setFee(show(op.fee_amount));
+          setFeeAsset(op.fee_currency);
+        }
+        setNote(op.note);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addOperation.open]);
@@ -270,8 +304,13 @@ export function OperationDialog() {
     setBusy(true);
     setError(null);
     try {
-      await api.createOperation(body);
-      toast.success(tab === 'transfer' ? 'Перевод добавлен' : 'Операция добавлена');
+      if (editId !== null) {
+        await api.updateOperation(editId, body);
+        toast.success(tab === 'transfer' ? 'Перевод изменён' : 'Операция изменена');
+      } else {
+        await api.createOperation(body);
+        toast.success(tab === 'transfer' ? 'Перевод добавлен' : 'Операция добавлена');
+      }
       bump();
       closeAddOperation();
     } catch (err) {
@@ -281,13 +320,15 @@ export function OperationDialog() {
     }
   };
 
-  const tabs: { value: Tab; label: ReactNode }[] = [
+  const allTabs: { value: Tab; label: ReactNode }[] = [
     { value: 'deposit', label: <><ArrowDownLeft className="h-3.5 w-3.5" />Пополнение</> },
     { value: 'withdrawal', label: <><ArrowUpRight className="h-3.5 w-3.5" />Вывод</> },
     { value: 'exchange', label: <><RefreshCw className="h-3.5 w-3.5" />{isCrypto ? 'Покупка/продажа' : 'Обмен'}</> },
     ...(showIncome ? [{ value: 'income' as Tab, label: <><Coins className="h-3.5 w-3.5" />Доход</> }] : []),
     { value: 'transfer', label: <><ArrowLeftRight className="h-3.5 w-3.5" />Перевод</> },
   ];
+  // A transfer stays a transfer; a simple operation cannot become one.
+  const tabs = allTabs.filter((t) => !editing || (editing.kind === 'transfer') === (t.value === 'transfer'));
 
   const dateField = (
     <div>
@@ -297,7 +338,7 @@ export function OperationDialog() {
   );
 
   return (
-    <Dialog open={addOperation.open} onClose={closeAddOperation} title="Новая операция" width={showIncome ? 'w-[640px]' : 'w-[560px]'}>
+    <Dialog open={addOperation.open} onClose={closeAddOperation} title={editing ? 'Изменить операцию' : 'Новая операция'} width={showIncome ? 'w-[640px]' : 'w-[560px]'}>
       <form onSubmit={submit} className="space-y-5" noValidate>
         <Segmented<Tab>
           ariaLabel="Тип операции"
@@ -475,7 +516,7 @@ export function OperationDialog() {
             Отмена
           </Button>
           <Button type="submit" variant="primary" loading={busy} disabled={transferImpossible || list.length === 0}>
-            Добавить
+            {editing ? 'Сохранить' : 'Добавить'}
           </Button>
         </div>
       </form>

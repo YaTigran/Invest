@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
-from invest.accounts import SubAccountKind
+from invest.accounts import Deposit, Exchange, Income, SubAccountKind, Withdrawal
 from invest.costbasis import Position, build_cost_basis
 from invest.fx import CbrRateProvider, convert
 from invest.marketdata import MarketDataStore, import_json_cache
@@ -357,6 +357,31 @@ def create_app(
             else:
                 check_prices(body.date, body.currency)
                 rows = storage.add_transfer(body.from_account, body.to_account, body.date, money, body.note)
+        except StorageError as e:
+            raise business(422, e)
+        return [_operation(o) for o in rows]
+
+    @app.put("/api/operations/{op_id}")
+    def update_operation(op_id: int, body: OperationIn) -> list[dict]:
+        money = Money(body.amount, body.currency)
+        try:
+            if isinstance(body, TransferIn):
+                check_prices(body.date, body.currency)
+                rows = storage.update_transfer(op_id, body.from_account, body.to_account, body.date, money, body.note)
+            else:
+                if isinstance(body, DepositIn):
+                    check_prices(body.date, body.currency)
+                    op = Deposit(body.date, money, None, body.note)
+                elif isinstance(body, WithdrawalIn):
+                    check_prices(body.date, body.currency, body.fee_currency)
+                    op = Withdrawal(body.date, money, None, body.note, body.fee())
+                elif isinstance(body, ExchangeIn):
+                    check_prices(body.date, body.currency, body.bought_currency, body.fee_currency)
+                    op = Exchange(body.date, money, Money(body.bought_amount, body.bought_currency), body.note, body.fee())
+                else:
+                    check_prices(body.date, body.currency)
+                    op = Income(body.date, money, body.note)
+                rows = storage.update_operation(op_id, body.account_id, op)
         except StorageError as e:
             raise business(422, e)
         return [_operation(o) for o in rows]

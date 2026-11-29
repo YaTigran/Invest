@@ -21,7 +21,7 @@ export class ApiError extends Error {
   }
 }
 
-type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export type Transport = (
   method: Method,
@@ -104,6 +104,7 @@ export const api = {
   operations: (accountId?: string, signal?: AbortSignal) =>
     call<Operation[]>('GET', `/operations${qs({ account_id: accountId })}`, undefined, signal),
   createOperation: (op: NewOperation) => call<Operation[]>('POST', '/operations', op),
+  updateOperation: (id: number, op: NewOperation) => call<Operation[]>('PUT', `/operations/${id}`, op),
   deleteOperation: (id: number) => call<null>('DELETE', `/operations/${id}`),
 
   summary: (currency: Currency, on?: string, signal?: AbortSignal) =>
