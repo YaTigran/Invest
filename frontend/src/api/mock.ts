@@ -172,6 +172,37 @@ function byCur(ids: string[], start: string, end: string, external: boolean): Re
   };
 }
 
+
+// ---- CBR rates (mock) ----
+const CBR_META: Record<string, { name: string; nominal: number }> = {
+  USD: { name: 'Доллар США', nominal: 1 },
+  EUR: { name: 'Евро', nominal: 1 },
+  AMD: { name: 'Армянских драмов', nominal: 100 },
+};
+
+/** CBR sets new rates on record dates Tue–Sat (business days). */
+function isCbrDate(d: string): boolean {
+  const wd = parseISO(d).getDay();
+  return wd !== 0 && wd !== 1;
+}
+
+function lastCbrDate(on: string): string {
+  const d = parseISO(on);
+  while (!isCbrDate(toISO(d))) d.setDate(d.getDate() - 1);
+  return toISO(d);
+}
+
+function cbrRateOn(code: string, recordDate: string): number {
+  const t = daysBetween('2020-01-01', recordDate);
+  const noise = Math.sin(t * 1.7) * 0.35 + Math.sin(t * 0.31) * 0.6;
+  if (code === 'USD') return rubPer('USD', recordDate) + noise;
+  if (code === 'EUR') return rubPer('EUR', recordDate) + noise * 1.1;
+  // 100 AMD ~ USD / 3.9
+  return (rubPer('USD', recordDate) + noise) / 3.9 + Math.sin(t * 0.9) * 0.05;
+}
+
+const r4 = (n: number) => n.toFixed(4);
+
 function sortOps() {
   ops.sort((x, y) => (x.date < y.date ? 1 : x.date > y.date ? -1 : y.id - x.id));
 }
@@ -427,6 +458,42 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
     const asset = (q('asset') ?? '').toUpperCase();
     const pu = priceUsd(asset, today);
     return { asset, ok: pu !== null, price_usd: pu === null ? null : pu.toFixed(pu < 1 ? 8 : 2) };
+  }
+  if (method === 'GET' && p === '/rates/cbr/latest') {
+    return {
+      today,
+      rates: Object.keys(CBR_META).map((code) => {
+        const date = lastCbrDate(today);
+        const before = parseISO(date);
+        before.setDate(before.getDate() - 1);
+        const prevDate = lastCbrDate(toISO(before));
+        const rate = Number(r4(cbrRateOn(code, date)));
+        const prev = Number(r4(cbrRateOn(code, prevDate)));
+        return {
+          code,
+          ...CBR_META[code],
+          rate: r4(rate),
+          date,
+          prev_rate: r4(prev),
+          change: r4(rate - prev),
+          change_rate: ((rate - prev) / prev).toFixed(6),
+        };
+      }),
+    };
+  }
+  if (method === 'GET' && p === '/rates/cbr/history') {
+    const codes = (q('codes') ?? Object.keys(CBR_META).join(',')).split(',').filter(Boolean);
+    for (const c of codes) if (!CBR_META[c]) throw new ApiError(422, `Неизвестный код валюты: ${c}`);
+    const start = q('start')!;
+    const end = q('end') ?? today;
+    const at = (d: string) => Object.fromEntries(codes.map((c) => [c, r4(cbrRateOn(c, lastCbrDate(d)))]));
+    const points = [{ date: start, rates: at(start) }];
+    const d = parseISO(start);
+    d.setDate(d.getDate() + 1);
+    for (let iso = toISO(d); iso <= end; d.setDate(d.getDate() + 1), iso = toISO(d)) {
+      if (isCbrDate(iso)) points.push({ date: iso, rates: at(iso) });
+    }
+    return { start, end, currencies: codes.map((code) => ({ code, ...CBR_META[code] })), points };
   }
   throw new ApiError(404, `Mock: нет обработчика ${method} ${p}`);
 };

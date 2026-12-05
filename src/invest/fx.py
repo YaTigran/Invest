@@ -6,7 +6,7 @@ import bisect
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Callable, Mapping, Protocol
 
@@ -65,7 +65,13 @@ class CbrRateProvider:
     """
 
     URL = "https://www.cbr.ru/scripts/XML_dynamic.asp?date_req1={:%d/%m/%Y}&date_req2={:%d/%m/%Y}&VAL_NM_RQ={}"
-    CBR_IDS = {Currency.USD: "R01235", Currency.EUR: "R01239"}
+    # code -> (CBR id, name, nominal for display as CBR publishes it)
+    CURRENCIES: dict[str, tuple[str, str, int]] = {
+        "USD": ("R01235", "Доллар США", 1),
+        "EUR": ("R01239", "Евро", 1),
+        "AMD": ("R01060", "Армянский драм", 100),
+    }
+    CBR_IDS = {code: info[0] for code, info in CURRENCIES.items()}
     ATTEMPTS = 3
 
     def __init__(
@@ -77,20 +83,45 @@ class CbrRateProvider:
         self._timeout = timeout
         self._cache = YearSeriesCache(self._fetch_year, store, "cbr", today)
 
-    def rate(self, currency: Currency, on: date) -> Decimal:
+    def rate(self, currency: Currency | str, on: date) -> Decimal:
+        """RUB for 1 unit of `currency` (any code from CURRENCIES) in effect on `on`."""
         if currency == Currency.RUB:
             return Decimal(1)
-        if currency not in self.CBR_IDS:
-            raise LookupError(f"No CBR id for {currency}")
+        record = self.record_on(str(currency), on)
+        if record is None:
+            raise LookupError(f"Нет курса ЦБ для {currency} на {on:%d.%m.%Y}")
+        return record[1]
+
+    def record_on(self, code: str, on: date) -> tuple[date, Decimal] | None:
+        """The CBR record in effect on `on`: (date of the record, RUB for 1 unit)."""
+        self._check_code(code)
         # Look in the year of `on`, then in the year before (for example, 1-9 January).
-        for day in (on, date(on.year - 1, 12, 31)):
-            value = self._cache.last_on_or_before(str(currency), day)
-            if value is not None:
-                return value
-        raise LookupError(f"Нет курса ЦБ для {currency} на {on:%d.%m.%Y}")
+        for year in (on.year, on.year - 1):
+            dates, values = self._cache.year(code, year)
+            i = bisect.bisect_right(dates, min(on, date(year, 12, 31))) - 1
+            if i >= 0:
+                return dates[i], values[i]
+        return None
+
+    def previous_record(self, code: str, before: date) -> tuple[date, Decimal] | None:
+        """The last CBR record with a date strictly before `before`."""
+        return self.record_on(code, before - timedelta(days=1))
+
+    def records(self, code: str, start: date, end: date) -> list[tuple[date, Decimal]]:
+        """CBR records with dates in (start, end], in date order."""
+        self._check_code(code)
+        result: list[tuple[date, Decimal]] = []
+        for year in range(start.year, end.year + 1):
+            dates, values = self._cache.year(code, year)
+            result.extend((d, v) for d, v in zip(dates, values) if start < d <= end)
+        return result
+
+    def _check_code(self, code: str) -> None:
+        if code not in self.CURRENCIES:
+            raise LookupError(f"Нет данных ЦБ для валюты {code}")
 
     def _fetch_year(self, currency: str, year: int) -> dict[date, Decimal]:
-        url = self.URL.format(date(year, 1, 1), date(year, 12, 31), self.CBR_IDS[Currency(currency)])
+        url = self.URL.format(date(year, 1, 1), date(year, 12, 31), self.CBR_IDS[str(currency)])
         req = urllib.request.Request(url, headers={"User-Agent": "invest-analytics"})
         # cbr.ru sometimes does not answer the TLS handshake: try again a few times.
         for attempt in range(self.ATTEMPTS):

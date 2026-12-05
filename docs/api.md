@@ -159,3 +159,29 @@ interface ReturnData {
   at start and every 60 s, so API requests usually read a warm cache.
 - If cbr.ru or Binance is not available, the server uses the last saved data (it can be old).
   It returns 502 only if there is no saved data at all.
+
+### CBR exchange rates
+Official CBR rates of foreign currencies against RUB. Codes: `USD`, `EUR`, `AMD`.
+A rate is for `nominal` units, as CBR publishes it (AMD: for 100 dram). Rate strings have 4 digits after the point.
+
+- `GET /api/rates/cbr/latest` →
+  ```ts
+  { today: string;
+    rates: { code: string; name: string; nominal: number;
+             rate: string;              // rate in effect today, RUB for `nominal` units
+             date: string;              // date from which this rate is in effect (CBR record date)
+             prev_rate: string | null;  // the previous CBR rate
+             change: string | null;     // rate - prev_rate
+             change_rate: string | null // change / prev_rate (0.0012 = +0.12 %)
+           }[] }
+  ```
+  For the header and the rate cards. Cheap (cached); the UI may poll it once per minute.
+- `GET /api/rates/cbr/history?codes=USD,EUR,AMD&start=YYYY-MM-DD&end=YYYY-MM-DD` →
+  ```ts
+  { start: string; end: string;
+    currencies: { code: string; name: string; nominal: number }[];
+    points: { date: string; rates: Record<string, string> }[] }
+  ```
+  One point for `start` (the rates in effect on that day) and one point for every date in (start, end]
+  when CBR set a new rate for any of the codes. Missing codes on a point carry the last value.
+  `codes` default: all. Max range: 10 years. 422 for an unknown code.

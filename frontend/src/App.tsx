@@ -5,6 +5,7 @@ import { AccountsPage } from './features/accounts/AccountsPage';
 import { Dashboard } from './features/dashboard/Dashboard';
 import { OperationDialog } from './features/operations/OperationDialog';
 import { OperationsPage } from './features/operations/OperationsPage';
+import { RatesPage } from './features/rates/RatesPage';
 import { useHashRoute } from './lib/useHashRoute';
 
 export default function App() {
@@ -25,6 +26,7 @@ export default function App() {
           />
         )}
         {route === 'operations' && <OperationsPage filter={opsFilter} setFilter={setOpsFilter} />}
+        {route === 'rates' && <RatesPage />}
       </main>
       <CreateAccountDialog />
       <OperationDialog />

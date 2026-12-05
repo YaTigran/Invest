@@ -10,12 +10,15 @@ export function HoverTip({
   tip,
   className,
   align = 'center',
+  side = 'top',
   focusable = true,
 }: {
   children: ReactNode;
   tip: ReactNode;
   className?: string;
   align?: 'center' | 'end' | 'start';
+  /** Where the tip opens; use 'bottom' near the top edge (e.g. in the header). */
+  side?: 'top' | 'bottom';
   focusable?: boolean;
 }) {
   return (
@@ -24,7 +27,8 @@ export function HoverTip({
       <span
         role="tooltip"
         className={cn(
-          'pointer-events-none absolute bottom-full z-30 mb-1.5 translate-y-1 whitespace-nowrap rounded-lg border border-line bg-surface px-3 py-2 text-left text-xs font-normal text-muted opacity-0 shadow-pop transition-all duration-150 group-hover/tip:translate-y-0 group-hover/tip:opacity-100 group-focus/tip:translate-y-0 group-focus/tip:opacity-100',
+          'pointer-events-none absolute z-30 whitespace-nowrap rounded-lg border border-line bg-surface px-3 py-2 text-left text-xs font-normal text-muted opacity-0 shadow-pop transition-all duration-150 group-hover/tip:translate-y-0 group-hover/tip:opacity-100 group-focus/tip:translate-y-0 group-focus/tip:opacity-100',
+          side === 'top' ? 'bottom-full mb-1.5 translate-y-1' : 'top-full mt-1.5 -translate-y-1',
           align === 'center' && 'left-1/2 -translate-x-1/2',
           align === 'end' && 'right-0',
           align === 'start' && 'left-0',

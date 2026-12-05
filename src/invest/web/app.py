@@ -205,6 +205,7 @@ class PriceWarmer:
         self._rates = rates
         self._interval = interval
         self._stop = threading.Event()
+        self._history_loaded = False
         self._thread = threading.Thread(target=self._run, name="price-warmer", daemon=True)
 
     def start(self) -> None:
@@ -215,8 +216,15 @@ class PriceWarmer:
 
     def warm_once(self) -> None:
         today = date.today()
-        for cur in (Currency.USD, Currency.EUR):
-            self._rates.fiat.rate(cur, today)
+        fiat = self._rates.fiat
+        for code in getattr(fiat, "CURRENCIES", (Currency.USD, Currency.EUR)):
+            fiat.rate(code, today)
+        if not self._history_loaded and hasattr(fiat, "records"):
+            # Once per start: CBR history for the «Курсы валют» tab (5 years). Past years are
+            # downloaded only the first time; then they come from market.db.
+            for code in fiat.CURRENCIES:
+                fiat.records(code, date(today.year - 5, 1, 1), today)
+            self._history_loaded = True
         assets = {
             m.currency
             for sub in self._storage.load_portfolio().sub_accounts
@@ -515,6 +523,81 @@ def create_app(
             return {"asset": str(code), "ok": True, "price_usd": None}
         price = rates.crypto.check(code)
         return {"asset": code, "ok": price is not None, "price_usd": _raw(price) if price is not None else None}
+
+    # --- CBR exchange rates ---
+
+    def cbr() -> CbrRateProvider:
+        fiat = rates.fiat
+        if not isinstance(fiat, CbrRateProvider) and not hasattr(fiat, "records"):
+            raise HTTPException(501, "Курсы ЦБ недоступны: источник курсов не ЦБ")
+        return fiat  # type: ignore[return-value]
+
+    def _rate4(x: Decimal) -> str:
+        return format(x.quantize(Decimal("0.0001")), "f")
+
+    @app.get("/api/rates/cbr/latest")
+    def cbr_latest() -> dict:
+        provider = cbr()
+        today = date.today()
+        result = []
+        for code, (_, name, nominal) in provider.CURRENCIES.items():
+            cur = provider.record_on(code, today)
+            if cur is None:
+                continue
+            prev = provider.previous_record(code, cur[0])
+            rate = cur[1] * nominal
+            prev_rate = prev[1] * nominal if prev else None
+            change = rate - prev_rate if prev_rate is not None else None
+            result.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "nominal": nominal,
+                    "rate": _rate4(rate),
+                    "date": cur[0].isoformat(),
+                    "prev_rate": _rate4(prev_rate) if prev_rate is not None else None,
+                    "change": _rate4(change) if change is not None else None,
+                    "change_rate": str((change / prev_rate).quantize(Decimal("0.000001"))) if change is not None and prev_rate else None,
+                }
+            )
+        return {"today": today.isoformat(), "rates": result}
+
+    @app.get("/api/rates/cbr/history")
+    def cbr_history(start: date, end: date, codes: str | None = None) -> dict:
+        provider = cbr()
+        if end < start:
+            raise HTTPException(422, "Дата окончания должна быть не раньше даты начала")
+        if (end - start).days > 3660:
+            raise HTTPException(422, "Период не может быть больше 10 лет")
+        wanted = [c.strip().upper() for c in codes.split(",") if c.strip()] if codes else list(provider.CURRENCIES)
+        unknown = [c for c in wanted if c not in provider.CURRENCIES]
+        if unknown:
+            raise HTTPException(422, f"Нет данных ЦБ для валюты: {', '.join(unknown)}")
+
+        nominal = {c: provider.CURRENCIES[c][2] for c in wanted}
+        current: dict[str, Decimal] = {}
+        for c in wanted:
+            rec = provider.record_on(c, start)
+            if rec is not None:
+                current[c] = rec[1]
+        changes: dict[date, dict[str, Decimal]] = {}
+        for c in wanted:
+            for d, v in provider.records(c, start, end):
+                changes.setdefault(d, {})[c] = v
+
+        def point(d: date) -> dict:
+            return {"date": d.isoformat(), "rates": {c: _rate4(v * nominal[c]) for c, v in current.items()}}
+
+        points = [point(start)]
+        for d in sorted(changes):
+            current.update(changes[d])
+            points.append(point(d))
+        return {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "currencies": [{"code": c, "name": provider.CURRENCIES[c][1], "nominal": nominal[c]} for c in wanted],
+            "points": points,
+        }
 
     @app.get("/api/meta")
     def meta() -> dict:

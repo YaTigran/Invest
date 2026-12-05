@@ -118,6 +118,30 @@ export interface PriceCheck {
   price_usd: string | null;
 }
 
+/** CBR rate of one foreign currency: RUB for `nominal` units (4 digits after the point). */
+export interface CbrRate {
+  code: string;
+  name: string;
+  nominal: number;
+  rate: string;
+  date: string;
+  prev_rate: string | null;
+  change: string | null;
+  change_rate: string | null;
+}
+
+export interface CbrLatest {
+  today: string;
+  rates: CbrRate[];
+}
+
+export interface CbrHistory {
+  start: string;
+  end: string;
+  currencies: { code: string; name: string; nominal: number }[];
+  points: { date: string; rates: Record<string, string> }[];
+}
+
 export interface Meta {
   first_operation_date: string | null;
   today: string;

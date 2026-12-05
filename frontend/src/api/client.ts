@@ -1,5 +1,7 @@
 import type {
   Account,
+  CbrHistory,
+  CbrLatest,
   Currency,
   HistoryPoint,
   Kind,
@@ -117,4 +119,8 @@ export const api = {
   prices: (currency: Currency, signal?: AbortSignal) => call<Prices>('GET', `/prices${qs({ currency })}`, undefined, signal),
   checkAsset: (asset: string, signal?: AbortSignal) =>
     call<PriceCheck>('GET', `/prices/check${qs({ asset })}`, undefined, signal),
+
+  cbrLatest: (signal?: AbortSignal) => call<CbrLatest>('GET', '/rates/cbr/latest', undefined, signal),
+  cbrHistory: (codes: string[], start: string, end: string, signal?: AbortSignal) =>
+    call<CbrHistory>('GET', `/rates/cbr/history${qs({ codes: codes.join(','), start, end })}`, undefined, signal),
 };
