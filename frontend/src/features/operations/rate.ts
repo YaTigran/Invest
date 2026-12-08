@@ -1,5 +1,5 @@
-import { isFiat, type Asset } from '../../api/types';
-import { amount, assetSymbol } from '../../lib/format';
+import { isFiat, isSecurity, type Asset } from '../../api/types';
+import { amount, assetSymbol, price } from '../../lib/format';
 
 const STABLE = ['USDT', 'USDC', 'FDUSD', 'DAI', 'TUSD', 'USDE'];
 
@@ -45,5 +45,7 @@ export function impliedRate(soldAmount: string, sold: Asset, boughtAmount: strin
   if (!(s > 0) || !(b > 0) || sold === bought) return null;
   const soldIsBase = quoteRank(sold) >= quoteRank(bought);
   const [base, quote, value] = soldIsBase ? [sold, bought, b / s] : [bought, sold, s / b];
+  // Price of 1 security piece in money: always 2 fraction digits ("1 шт. = 1 006,00 ₽").
+  if (isSecurity(base) && isFiat(quote)) return `1 ${assetSymbol(base)} = ${price(value, quote)}`;
   return `1 ${assetSymbol(base)} = ${fmt(value)} ${assetSymbol(quote)}`;
 }

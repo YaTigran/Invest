@@ -17,16 +17,19 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
-from invest.accounts import Deposit, Exchange, Income, SubAccountKind, TaxRefund, Withdrawal
+from invest.accounts import Deposit, Exchange, Expense, Income, SubAccountKind, TaxRefund, Withdrawal
 from invest.costbasis import Position, build_cost_basis
+from invest.dealprices import DealPriceFallback
 from invest.fx import CbrRateProvider, convert
 from invest.marketdata import MarketDataStore, import_json_cache
-from invest.money import Currency, Money, is_fiat, normalize_asset
+from invest.money import Currency, Money, is_fiat, is_security, normalize_asset
 from invest.prices import BinancePriceProvider, MarketRates
 from invest.returns import ReturnResult, calculate_return
-from invest.storage import AccountRow, NotFound, OperationRow, Storage, StorageError
+from invest.securities import MoexPriceProvider
+from invest.storage import AccountRow, NotFound, OperationRow, SecurityRow, Storage, StorageError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+MOEX_DEFAULT_BASE = "http://iss.moex.com/iss"
 log = logging.getLogger("invest")
 
 
@@ -75,6 +78,18 @@ class _WithFee(BaseModel):
 class DepositIn(_OpBase):
     type: Literal["deposit"]
     account_id: str
+    # What was paid for the whole amount (for example, securities bought at another broker).
+    cost_amount: Decimal | None = Field(default=None, ge=0)
+    cost_currency: Currency | None = None
+
+    @model_validator(mode="after")
+    def _cost_pair(self):
+        if (self.cost_amount is None) != (self.cost_currency is None):
+            raise ValueError("Укажите и сумму, и валюту цены покупки")
+        return self
+
+    def cost(self) -> Money | None:
+        return Money(self.cost_amount, self.cost_currency) if self.cost_amount is not None else None
 
 
 class WithdrawalIn(_OpBase, _WithFee):
@@ -99,6 +114,11 @@ class TaxRefundIn(_OpBase):
     account_id: str
 
 
+class ExpenseIn(_OpBase):
+    type: Literal["expense"]
+    account_id: str
+
+
 class TransferIn(_OpBase):
     type: Literal["transfer"]
     from_account: str
@@ -106,7 +126,7 @@ class TransferIn(_OpBase):
 
 
 OperationIn = Annotated[
-    Union[DepositIn, WithdrawalIn, ExchangeIn, IncomeIn, TaxRefundIn, TransferIn], Field(discriminator="type")
+    Union[DepositIn, WithdrawalIn, ExchangeIn, IncomeIn, TaxRefundIn, ExpenseIn, TransferIn], Field(discriminator="type")
 ]
 
 
@@ -144,6 +164,9 @@ def _operation(o: OperationRow) -> dict:
         "counterparty": o.counterparty,
         "transfer_id": o.transfer_id,
         "note": o.note,
+        "cost_amount": _raw(o.cost_amount) if o.cost_amount is not None else None,
+        "cost_currency": str(o.cost_currency) if o.cost_currency else None,
+        "external_id": o.external_id,
     }
 
 
@@ -157,7 +180,9 @@ def _return(r: ReturnResult) -> dict:
     }
 
 
-def _position(asset: str, quantity: Decimal, value: Decimal, lot: Position, currency: Currency) -> dict:
+def _position(
+    asset: str, quantity: Decimal, value: Decimal, lot: Position, currency: Currency, names: dict[str, str] | None = None
+) -> dict:
     """Position with average purchase price (FIFO lots that are left) and unrealised profit."""
     if asset == currency:
         avg, cost = None, value  # RUB in RUB: no price, no profit
@@ -168,6 +193,7 @@ def _position(asset: str, quantity: Decimal, value: Decimal, lot: Position, curr
     return {
         "amount": _raw(quantity),
         "currency": str(asset),
+        "name": (names or {}).get(str(asset)),
         "value": _s(value),
         "avg_price": _price(avg) if avg is not None else None,
         "cost": _s(cost),
@@ -237,9 +263,17 @@ class PriceWarmer:
             if not is_fiat(m.currency)
         }
         for asset in sorted(assets):
-            self._rates.crypto.live(asset)
-            # Daily closes of the current year (for charts); loaded once per day.
-            self._rates.crypto.price_usd(asset, today - timedelta(days=1))
+            try:
+                if is_security(asset):
+                    # Live price and the daily values of the current year (for charts).
+                    self._rates.rate(asset, today)
+                    self._rates.rate(asset, today - timedelta(days=1))
+                else:
+                    self._rates.crypto.live(asset)
+                    # Daily closes of the current year (for charts); loaded once per day.
+                    self._rates.crypto.price_usd(asset, today - timedelta(days=1))
+            except LookupError as e:  # one asset without a price must not stop the others
+                log.warning("price warmer: %s: %s", asset, e)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -272,10 +306,25 @@ def create_app(
 ) -> FastAPI:
     data_dir = Path(os.environ.get("INVEST_DATA_DIR", REPO_ROOT / "data"))
     storage = storage or Storage(data_dir / "invest.db")
-    rates = rates or MarketRates(
-        fiat=CbrRateProvider(store=market_store(data_dir)),
-        crypto=BinancePriceProvider(store=market_store(data_dir)),
-    )
+    if rates is None:
+        fiat = CbrRateProvider(store=market_store(data_dir))
+        # MOEX over plain HTTP by default: the HTTPS certificate of iss.moex.com is from
+        # "Russian Trusted Root CA", which Python does not trust (see MoexPriceProvider).
+        # The data is public. INVEST_MOEX_BASE = other ISS address (for example, the https one
+        # together with INVEST_MOEX_CAFILE = PEM of that root CA).
+        moex = MoexPriceProvider(
+            store=market_store(data_dir),
+            fx=fiat,
+            # Short timeout: sometimes a request stalls for ~20 s, and a retry usually answers at once.
+            timeout=5.0,
+            cafile=os.environ.get("INVEST_MOEX_CAFILE") or None,
+            base=os.environ.get("INVEST_MOEX_BASE") or MOEX_DEFAULT_BASE,
+        )
+        rates = MarketRates(
+            fiat=fiat,
+            crypto=BinancePriceProvider(store=market_store(data_dir)),
+            securities=DealPriceFallback(moex, storage.ordered_operations, lambda: storage.revision, fiat),
+        )
     if frontend_dist is None:
         frontend_dist = Path(os.environ.get("INVEST_FRONTEND_DIST", REPO_ROOT / "frontend" / "dist"))
 
@@ -301,6 +350,10 @@ def create_app(
     async def _source_unavailable(_: Request, e: URLError):
         return JSONResponse(status_code=502, content={"detail": f"Не удалось получить курсы или цены: {e.reason}"})
 
+    @app.exception_handler(TimeoutError)
+    async def _source_timeout(_: Request, e: TimeoutError):
+        return JSONResponse(status_code=502, content={"detail": "Источник курсов или цен не ответил вовремя. Попробуйте позже."})
+
     @app.exception_handler(LookupError)
     async def _no_rate(_: Request, e: LookupError):
         return JSONResponse(status_code=422, content={"detail": str(e.args[0]) if e.args else str(e)})
@@ -309,10 +362,13 @@ def create_app(
         return HTTPException(status_code=status, detail=str(e))
 
     def check_prices(on: date, *assets: str | None) -> None:
-        """Fail early (422) if there is no price for a crypto asset on the date."""
+        """Fail early (422) if there is no price for a crypto asset or a security on the date."""
         for a in assets:
             if a and not is_fiat(a):
-                rates.crypto.price_usd(a, min(on, date.today()))
+                rates.rate(a, min(on, date.today()))
+
+    def security_names() -> dict[str, str]:
+        return {sec.isin: sec.name for sec in storage.list_securities()}
 
     # --- accounts ---
 
@@ -356,7 +412,7 @@ def create_app(
         try:
             if isinstance(body, DepositIn):
                 check_prices(body.date, body.currency)
-                rows = storage.add_deposit(body.account_id, body.date, money, body.note)
+                rows = storage.add_operation(body.account_id, Deposit(body.date, money, None, body.note, body.cost()))
             elif isinstance(body, WithdrawalIn):
                 check_prices(body.date, body.currency, body.fee_currency)
                 rows = storage.add_withdrawal(body.account_id, body.date, money, body.note, body.fee())
@@ -370,6 +426,9 @@ def create_app(
             elif isinstance(body, TaxRefundIn):
                 # Fiat only: the domain rejects crypto, so no price check.
                 rows = storage.add_tax_refund(body.account_id, body.date, money, body.note)
+            elif isinstance(body, ExpenseIn):
+                check_prices(body.date, body.currency)
+                rows = storage.add_expense(body.account_id, body.date, money, body.note)
             else:
                 check_prices(body.date, body.currency)
                 rows = storage.add_transfer(body.from_account, body.to_account, body.date, money, body.note)
@@ -387,7 +446,7 @@ def create_app(
             else:
                 if isinstance(body, DepositIn):
                     check_prices(body.date, body.currency)
-                    op = Deposit(body.date, money, None, body.note)
+                    op = Deposit(body.date, money, None, body.note, body.cost())
                 elif isinstance(body, WithdrawalIn):
                     check_prices(body.date, body.currency, body.fee_currency)
                     op = Withdrawal(body.date, money, None, body.note, body.fee())
@@ -397,6 +456,9 @@ def create_app(
                 elif isinstance(body, IncomeIn):
                     check_prices(body.date, body.currency)
                     op = Income(body.date, money, body.note)
+                elif isinstance(body, ExpenseIn):
+                    check_prices(body.date, body.currency)
+                    op = Expense(body.date, money, body.note)
                 else:
                     op = TaxRefund(body.date, money, body.note)
                 rows = storage.update_operation(op_id, body.account_id, op)
@@ -419,6 +481,7 @@ def create_app(
         on = on or date.today()
         portfolio = storage.load_portfolio()
         cb = build_cost_basis(storage.ordered_operations(), on, rates)
+        names = security_names()
         accounts = []
         total = Money.zero(currency)
         by_asset: dict[str, tuple[Decimal, Decimal]] = {}  # asset -> (quantity, value)
@@ -428,7 +491,7 @@ def create_app(
             for m in sub.holdings(on):
                 v = convert(m, currency, on, rates).amount
                 value += Money(v, currency)
-                holdings.append(_position(m.currency, m.amount, v, cb.position(sub.id, m.currency), currency))
+                holdings.append(_position(m.currency, m.amount, v, cb.position(sub.id, m.currency), currency, names))
                 q, tv = by_asset.get(m.currency, (Decimal(0), Decimal(0)))
                 by_asset[m.currency] = (q + m.amount, tv + v)
             total += value
@@ -436,7 +499,7 @@ def create_app(
                 {"id": sub.id, "name": sub.name, "kind": sub.kind.value, "value": _s(value.amount), "holdings": holdings}
             )
         positions = [
-            _position(asset, q, v, cb.total(asset), currency)
+            _position(asset, q, v, cb.total(asset), currency, names)
             for asset, (q, v) in sorted(by_asset.items(), key=lambda kv: -kv[1][1])
         ]
         return {
@@ -495,7 +558,7 @@ def create_app(
         quantities: dict[str, Decimal] = {}
         for sub in storage.load_portfolio().sub_accounts:
             for m in sub.holdings(today):
-                if not is_fiat(m.currency):
+                if not is_fiat(m.currency) and not is_security(m.currency):  # crypto only
                     quantities[m.currency] = quantities.get(m.currency, Decimal(0)) + m.amount
         usd_rate = convert(Money(1, Currency.USD), currency, today, rates.fiat).amount
         cb = build_cost_basis(storage.ordered_operations(), today, rates)
@@ -531,8 +594,73 @@ def create_app(
             return {"asset": asset.strip().upper(), "ok": False, "price_usd": None}
         if is_fiat(code):
             return {"asset": str(code), "ok": True, "price_usd": None}
+        if is_security(code):
+            return {"asset": code, "ok": False, "price_usd": None}  # see /api/securities/check
         price = rates.crypto.check(code)
         return {"asset": code, "ok": price is not None, "price_usd": _raw(price) if price is not None else None}
+
+    # --- securities ---
+
+    @app.get("/api/securities")
+    def list_securities() -> list[dict]:
+        return [{"isin": sec.isin, "name": sec.name, "kind": sec.kind} for sec in storage.list_securities()]
+
+    @app.get("/api/securities/check")
+    def check_security(isin: str) -> dict:
+        code = isin.strip().upper()
+        if not is_security(code):
+            return {"isin": code, "ok": False, "name": None, "price": None}
+        known = security_names().get(code)
+        info = getattr(rates.securities, "info", None)
+        name = known
+        if name is None and info is not None:
+            try:
+                found = info(code)
+            except (LookupError, URLError):
+                found = None
+            name = found.shortname if found is not None else None
+        try:
+            price = rates.rate(code, date.today())
+        except (LookupError, URLError):
+            price = None
+        return {"isin": code, "ok": price is not None, "name": name, "price": _s(price) if price is not None else None}
+
+    @app.post("/api/import/alfa")
+    async def import_alfa(request: Request, account_id: str) -> dict:
+        """Import an Alfa-Investments broker report (XML, the request body) into a brokerage account."""
+        acc = storage.get_account(account_id)
+        if acc.kind != SubAccountKind.BROKERAGE:
+            raise HTTPException(422, "Отчёт брокера можно загрузить только в брокерский счёт")
+        from invest.importers.alfa import parse_alfa_report
+        data = await request.body()
+        if not data:
+            raise HTTPException(422, "Пустой файл")
+        try:
+            result = parse_alfa_report(data)
+        except ValueError as e:
+            raise HTTPException(422, f"Не удалось прочитать отчёт: {e}") from e
+        try:
+            storage.save_securities([SecurityRow(s_.isin, s_.name, s_.kind) for s_ in result.securities])
+            stats = storage.import_operations(account_id, [(i.external_id, i.op) for i in result.operations])
+        except StorageError as e:
+            raise business(422, e)
+        # Reconciliation: positions after the import vs the end positions in the report.
+        account = storage.load_portfolio()[account_id]
+        end = result.period[1] if result.period else date.today()
+        actual = account.balances(max(end, date.today()))
+        mismatches = [
+            {"asset": a, "expected": _raw(result.expected.get(a, Decimal(0))), "actual": _raw(actual.get(a, Decimal(0)))}
+            for a in sorted(set(result.expected) | set(actual), key=str)
+            if result.expected.get(a, Decimal(0)) != actual.get(a, Decimal(0))
+        ]
+        return {
+            "added": stats.added,
+            "skipped": stats.skipped,
+            "securities": len(result.securities),
+            "period": [d.isoformat() for d in result.period] if result.period else None,
+            "warnings": result.warnings,
+            "mismatches": mismatches,
+        }
 
     # --- CBR exchange rates ---
 

@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
-import { ArrowDownLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Coins, Landmark, Pencil, Plus, Receipt, RefreshCw, ShoppingCart, BadgeDollarSign, Trash2, type LucideIcon } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Coins, Landmark, Pencil, Plus, Receipt, ReceiptText, RefreshCw, ShoppingCart, BadgeDollarSign, Trash2, type LucideIcon } from 'lucide-react';
 import { api } from '../../api/client';
-import type { Operation } from '../../api/types';
+import { isSecurity, type Asset, type Operation, type Security } from '../../api/types';
 import { EmptyState } from '../../components/EmptyState';
 import { Button } from '../../components/ui/Button';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
@@ -11,12 +11,13 @@ import { useToast } from '../../components/ui/Toast';
 import { cn } from '../../components/ui/cn';
 import { useApp } from '../../lib/app';
 import { dateShort } from '../../lib/dates';
-import { assetAmount, OP_LABEL, plural } from '../../lib/format';
+import { assetAmount, assetName, OP_LABEL, plural } from '../../lib/format';
+import { useSecurities } from '../../lib/securities';
 import { useApi } from '../../lib/useApi';
 import { accountName, buildRows, type Row } from './rows';
 import { exchangeKind, impliedRate } from './rate';
 
-type RowType = 'deposit' | 'withdrawal' | 'exchange' | 'buy' | 'sell' | 'income' | 'tax_refund' | 'transfer';
+type RowType = 'deposit' | 'withdrawal' | 'exchange' | 'buy' | 'sell' | 'income' | 'tax_refund' | 'expense' | 'transfer';
 
 const VIOLET = 'text-[#9887ef] bg-[#9887ef]/10 ring-[#9887ef]/20';
 const TYPE_STYLE: Record<RowType, { icon: LucideIcon; cls: string }> = {
@@ -27,18 +28,42 @@ const TYPE_STYLE: Record<RowType, { icon: LucideIcon; cls: string }> = {
   sell: { icon: BadgeDollarSign, cls: VIOLET },
   income: { icon: Coins, cls: 'text-warn bg-warn/10 ring-warn/20' },
   tax_refund: { icon: Landmark, cls: 'text-warn bg-warn/10 ring-warn/20' },
+  // Same colour as a withdrawal (money goes out), but it is a loss, not a flow.
+  expense: { icon: ReceiptText, cls: 'text-muted bg-surface-3 ring-line-strong' },
   transfer: { icon: ArrowLeftRight, cls: 'text-accent bg-accent/10 ring-accent/20' },
 };
 
-function TypeChip({ type }: { type: RowType }) {
+function TypeChip({ type, imported }: { type: RowType; imported?: string | null }) {
   const { icon: Icon, cls } = TYPE_STYLE[type];
   return (
     <span className="inline-flex items-center gap-2">
-      <span className={cn('flex h-7 w-7 items-center justify-center rounded-lg ring-1 ring-inset', cls)}>
+      <span className={cn('flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ring-1 ring-inset', cls)}>
         <Icon className="h-3.5 w-3.5" strokeWidth={2.25} />
       </span>
-      <span className="text-[13px] font-medium">{OP_LABEL[type]}</span>
+      <span className="flex flex-col">
+        <span className="text-[13px] font-medium">{OP_LABEL[type]}</span>
+        {imported && (
+          <span className="text-[11px] leading-4 text-subtle" title={`Загружено из отчёта брокера: ${imported}`}>
+            импорт
+          </span>
+        )}
+      </span>
     </span>
+  );
+}
+
+/** Quantity of an asset; a security also shows its name (ISIN on hover). */
+function Qty({ amount, asset, securities }: { amount: string; asset: Asset; securities: Map<string, Security> }) {
+  const text = assetAmount(amount, asset);
+  if (!isSecurity(asset)) return <>{text}</>;
+  const name = securities.get(asset)?.name;
+  return (
+    <>
+      {text}{' '}
+      <span className="inline-block max-w-[200px] truncate align-bottom font-normal text-muted" title={`${name ? `${name} · ` : ''}${asset}`}>
+        {assetName(asset, name)}
+      </span>
+    </>
   );
 }
 
@@ -55,6 +80,7 @@ export function OperationsPage({ filter, setFilter }: Props) {
   const onError = useCallback((e: Error) => toast.error(e.message), [toast]);
   const opsQ = useApi((s) => api.operations(filter || undefined, s), [filter, version], { onError });
   const rows = useMemo(() => buildRows(opsQ.data ?? []), [opsQ.data]);
+  const securities = useSecurities();
   const filterValid = !filter || !accounts || accounts.some((a) => a.id === filter);
 
   const noAccounts = accounts && accounts.length === 0;
@@ -116,7 +142,7 @@ export function OperationsPage({ filter, setFilter }: Props) {
           <EmptyState
             icon={Receipt}
             title={filter ? 'На этом счёте нет операций' : 'Операций пока нет'}
-            text="Добавьте пополнение, вывод, обмен, доход от стейкинга, возврат налога или перевод между счетами."
+            text="Добавьте пополнение, вывод, обмен или покупку, доход, возврат налога, расход или перевод между счетами."
             action={
               <Button variant="primary" onClick={() => openAddOperation(filter || undefined)}>
                 <Plus className="h-4 w-4" />
@@ -138,7 +164,13 @@ export function OperationsPage({ filter, setFilter }: Props) {
             </thead>
             <tbody>
               {rows.map((r) => (
-                <OperationRow key={r.kind === 'single' ? r.op.id : `t${r.id}`} row={r} onEdit={() => openEditOperation(r)} onDelete={() => setDeleting(r)} />
+                <OperationRow
+                  key={r.kind === 'single' ? r.op.id : `t${r.id}`}
+                  row={r}
+                  securities={securities}
+                  onEdit={() => openEditOperation(r)}
+                  onDelete={() => setDeleting(r)}
+                />
               ))}
             </tbody>
           </table>
@@ -171,10 +203,26 @@ function Fee({ op }: { op: Operation }) {
   return <span className="num mt-0.5 text-xs text-subtle">комиссия {assetAmount(op.fee_amount, op.fee_currency)}</span>;
 }
 
-function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void; onDelete: () => void }) {
+function Cost({ op }: { op: Operation }) {
+  if (op.cost_amount === null || !op.cost_currency) return null;
+  return <span className="num mt-0.5 text-xs text-subtle">цена покупки {assetAmount(op.cost_amount, op.cost_currency)}</span>;
+}
+
+function OperationRow({
+  row,
+  securities,
+  onEdit,
+  onDelete,
+}: {
+  row: Row;
+  securities: Map<string, Security>;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
   const { accounts } = useApp();
   const date = row.kind === 'single' ? row.op.date : row.date;
   const note = row.kind === 'single' ? row.op.note : row.note;
+  const imported = row.kind === 'single' ? row.op.external_id : (row.from ?? row.to)?.external_id;
 
   let type: RowType;
   let account: ReactNode;
@@ -183,7 +231,7 @@ function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void;
   if (row.kind === 'transfer') {
     type = 'transfer';
     const side = (row.from ?? row.to) as Operation;
-    const amt = assetAmount(side.amount, side.currency);
+    const amt = <Qty amount={side.amount} asset={side.currency} securities={securities} />;
     if (row.from && row.to) {
       account = (
         <span className="inline-flex items-center gap-1.5">
@@ -215,10 +263,18 @@ function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void;
   } else {
     const op = row.op;
     account = accountName(accounts, op.account_id);
-    const amt = assetAmount(op.amount, op.currency);
+    const amt = <Qty amount={op.amount} asset={op.currency} securities={securities} />;
     if (op.type === 'deposit' || op.type === 'income' || op.type === 'tax_refund') {
       type = op.type;
-      sum = <span className="num font-medium text-up">+{amt}</span>;
+      sum = (
+        <div className="flex flex-col items-end">
+          <span className="num font-medium text-up">+{amt}</span>
+          <Cost op={op} />
+        </div>
+      );
+    } else if (op.type === 'expense') {
+      type = 'expense';
+      sum = <span className="num font-medium">−{amt}</span>;
     } else if (op.type === 'withdrawal') {
       type = 'withdrawal';
       sum = (
@@ -235,7 +291,9 @@ function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void;
         <div className="flex flex-col items-end">
           <span className="num font-medium">
             −{amt} <span className="text-subtle">→</span>{' '}
-            <span className="text-up">+{op.bought_amount && op.bought_currency ? assetAmount(op.bought_amount, op.bought_currency) : '—'}</span>
+            <span className="text-up">
+              +{op.bought_amount && op.bought_currency ? <Qty amount={op.bought_amount} asset={op.bought_currency} securities={securities} /> : '—'}
+            </span>
           </span>
           {rate && <span className="num mt-0.5 text-xs text-subtle">{rate}</span>}
           <Fee op={op} />
@@ -248,7 +306,7 @@ function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void;
     <tr className="group border-b border-line transition-colors last:border-0 hover:bg-surface-2/40">
       <td className="num whitespace-nowrap py-3 pl-6 pr-4 text-muted">{dateShort(date)}</td>
       <td className="px-4 py-3">
-        <TypeChip type={type} />
+        <TypeChip type={type} imported={imported} />
       </td>
       <td className="px-4 py-3 font-medium">{account}</td>
       <td className="whitespace-nowrap px-4 py-3 text-right">{sum}</td>

@@ -8,22 +8,30 @@ Rules:
   Quantities of assets (operation amounts, holdings) are not rounded (crypto can have 8+ digits).
 - Dates are `YYYY-MM-DD`. Date-times are ISO 8601 with timezone.
 - Report currency: `"RUB" | "USD" | "EUR"` (fiat).
-- Asset: a fiat currency or a crypto symbol in upper case: `"RUB"`, `"USD"`, `"BTC"`, `"ETH"`, `"USDT"`, ...
-- Sub-account kind: `"cash" | "crypto" | "deposit" | "brokerage"`. Now `"cash"` and `"crypto"` can be created.
+- Asset: a fiat currency, a crypto symbol or a security ISIN, in upper case:
+  `"RUB"`, `"USD"`, `"BTC"`, `"USDT"`, `"RU000A10D533"`, ... A security is any code that is a valid ISIN
+  (12 characters with the check digit).
+- Sub-account kind: `"cash" | "crypto" | "deposit" | "brokerage"`. Now `"cash"`, `"crypto"` and `"brokerage"` can be created.
 - Errors: HTTP 4xx with body `{"detail": "<text for the user>"}`.
   Business errors (for example, negative balance) use 422 or 409 and `detail` is a string.
 
 ## Rules by account kind
 
-| | cash | crypto |
-|---|---|---|
-| Assets | fiat only | fiat and crypto |
-| deposit / withdrawal | yes | yes |
-| exchange | yes | yes (this is buy/sell: sold → bought) |
-| income | no | yes (staking, Earn, airdrop) |
-| tax_refund | yes (fiat) | yes (fiat) |
-| fee on withdrawal / exchange | no | yes (optional) |
-| transfer | fiat; to cash account only fiat | any asset |
+| | cash | crypto | brokerage |
+|---|---|---|---|
+| Assets | fiat only | fiat and crypto | fiat and securities (ISIN) |
+| deposit / withdrawal | yes | yes | yes (deposit may have `cost`) |
+| exchange | yes | yes (this is buy/sell: sold → bought) | yes (buy/sell, bond redemption) |
+| income | no | yes (staking, Earn, airdrop) | yes (coupons, dividends) |
+| tax_refund | yes (fiat) | yes (fiat) | yes (fiat) |
+| expense | yes | yes | yes (fees outside deals, margin interest, taxes) |
+| fee on withdrawal / exchange | no | yes (optional) | yes (optional) |
+| negative fiat balance | no | no | yes (margin: a debt to the broker) |
+| transfer | fiat; to cash account only fiat | any asset | fiat and securities |
+
+Securities in a brokerage account:
+- Buy = `exchange` RUB → N pieces of the ISIN. For bonds the RUB amount includes the accrued interest (НКД) paid.
+- Value of 1 piece = MOEX price on the date; for bonds: clean price % × face value / 100 + accrued interest.
 
 ## Types
 
@@ -37,7 +45,7 @@ interface Account { id: string; name: string; kind: Kind }
 interface Operation {
   id: number;
   account_id: string;
-  type: "deposit" | "withdrawal" | "exchange" | "income" | "tax_refund";
+  type: "deposit" | "withdrawal" | "exchange" | "income" | "tax_refund" | "expense";
   date: string;
   amount: string;          // deposit/withdrawal/income/tax_refund: amount; exchange: sold amount
   currency: Asset;         // deposit/withdrawal/income/tax_refund: asset; exchange: sold asset
@@ -48,6 +56,9 @@ interface Operation {
   counterparty: string | null; // account id for transfers inside the portfolio, else null
   transfer_id: number | null;  // same value on both sides of one transfer
   note: string;
+  cost_amount: string | null;    // only deposit: what was paid for the whole amount (purchase price)
+  cost_currency: Currency | null;
+  external_id: string | null;    // set for imported operations (e.g. "alfa:1234567-000:trade:123")
 }
 
 interface Money { amount: string; currency: Asset }
@@ -55,7 +66,7 @@ interface Money { amount: string; currency: Asset }
 interface ReturnData {
   start_value: string;
   end_value: string;
-  net_flows: string;   // deposits minus withdrawals (income and tax_refund are not flows, they are profit)
+  net_flows: string;   // deposits minus withdrawals (income, tax_refund and expense are not flows: they are profit or loss)
   profit: string;
   rate: string | null; // 0.05 = 5%; null if it cannot be calculated
 }
@@ -72,19 +83,23 @@ interface ReturnData {
 ### Operations
 - `GET /api/operations?account_id=<id>` → `Operation[]`, newest first. Without `account_id` returns all operations.
 - `POST /api/operations` → 201 `Operation[]` (created operations; a transfer creates two). Body is one of:
-  - `{ type: "deposit",    account_id, date, amount, currency, note? }`
+  - `{ type: "deposit",    account_id, date, amount, currency, cost_amount?, cost_currency?, note? }` —
+    `cost_*` (both or none): the purchase price of the whole amount, for assets bought elsewhere.
+    Without it the purchase price is the market value on the date.
   - `{ type: "withdrawal", account_id, date, amount, currency, fee_amount?, fee_currency?, note? }`
   - `{ type: "exchange",   account_id, date, amount, currency, bought_amount, bought_currency, fee_amount?, fee_currency?, note? }`
   - `{ type: "income",     account_id, date, amount, currency, note? }`
   - `{ type: "tax_refund", account_id, date, amount, currency, note? }` — tax refund (tax deduction).
     Fiat only, any account kind. It is profit, not a deposit.
+  - `{ type: "expense",    account_id, date, amount, currency, note? }` — expense (fee outside a deal,
+    margin interest, tax). It is a loss, not a withdrawal.
   - `{ type: "transfer",   from_account, to_account, date, amount, currency, note? }`
   `currency` / `bought_currency` / `fee_currency` are assets. `fee_amount` and `fee_currency` go together.
   422 if a balance becomes negative, the asset is not allowed for the account kind,
-  there is no price for a crypto symbol (unknown coin), or data is not valid.
+  there is no price for a crypto symbol (unknown coin) or a security (unknown ISIN), or data is not valid.
 - `PUT /api/operations/{id}` → 200 `Operation[]`. Body: the same as for POST. Replaces the operation;
   its id stays, so the order of operations inside a day does not change.
-  - A simple operation (deposit / withdrawal / exchange / income / tax_refund) can change its type, account,
+  - A simple operation (deposit / withdrawal / exchange / income / tax_refund / expense) can change its type, account,
     date, amounts and note, but cannot become a transfer.
   - A transfer is changed with a `transfer` body; `{id}` can be either side; both sides change.
   422 for the same reasons as POST (the whole history of the old and new accounts is checked);
@@ -99,8 +114,9 @@ interface ReturnData {
     positions: Position[] }  // whole portfolio, grouped by asset
 
   interface Position {
-    amount: string;            // quantity of the asset
+    amount: string;            // quantity of the asset (fiat in a brokerage account can be negative: margin)
     currency: Asset;
+    name: string | null;       // security name (from imports) for an ISIN, else null
     value: string;             // amount * price on `on`, in report currency
     avg_price: string | null;  // average purchase price of 1 unit, in report currency;
                                // null if the asset is the report currency (RUB in RUB)
@@ -112,10 +128,11 @@ interface ReturnData {
   For today crypto uses the live price (refreshed at most once per minute on the server).
 
   Purchase price: FIFO by transactions. Each acquisition is a lot; its cost is converted at CBR on the deal date:
-  - deposit from outside: CBR rate (crypto: Binance price × CBR USD) on the deposit date;
+  - deposit from outside: its `cost` if given; else CBR rate (crypto: Binance price × CBR USD;
+    security: MOEX price) on the deposit date;
   - exchange / buy: what was given (sold amount at CBR on the deal date) + fee;
   - income (staking) and tax refund: market price on the date.
-  Sell / withdrawal / fee take the oldest lots first. A transfer between own accounts moves
+  Sell / withdrawal / fee / expense take the oldest lots first. A transfer between own accounts moves
   the lots with their dates and costs. `avg_price` = cost of the remaining lots / their quantity.
 - `GET /api/returns?currency=RUB&start=YYYY-MM-DD&end=YYYY-MM-DD` →
   ```ts
@@ -145,7 +162,30 @@ interface ReturnData {
   ```
   Server cache: 60 s. The UI polls it (and `/summary`) once per minute while the page is visible.
 - `GET /api/prices/check?asset=BTC` → `{ asset: string; ok: boolean; price_usd: string | null }`.
-  Use it to validate a crypto symbol in the operation form.
+  Use it to validate a crypto symbol in the operation form. For an ISIN it returns `ok: false`:
+  use `/api/securities/check`.
+  `/api/prices` lists crypto only (not securities).
+
+### Securities
+- `GET /api/securities` → `{ isin: string; name: string; kind: "bond" | "fund" | "share" | "other" }[]` —
+  names of securities known from imports.
+- `GET /api/securities/check?isin=RU000A10D533` →
+  `{ isin: string; ok: boolean; name: string | null; price: string | null }` — `price`: RUB for 1 piece today
+  (bonds with accrued interest). `ok: false` for a bad ISIN or a security without a price.
+
+### Import
+- `POST /api/import/alfa?account_id=<id>` — body: the Alfa-Investments broker report as XML
+  (`Content-Type: application/xml`, the file bytes as is). Only for a `brokerage` account. →
+  ```ts
+  { added: number;      // new operations saved
+    skipped: number;    // operations already imported before (same external_id)
+    securities: number; // securities found in the report (names are saved)
+    period: [string, string] | null;
+    warnings: string[]; // rows that were not understood (Russian)
+    mismatches: { asset: Asset; expected: string; actual: string }[] } // end positions: report vs account
+  ```
+  It can be called again with the same or an overlapping report: only new operations are added.
+  422 if the file cannot be read or the history becomes invalid (nothing is saved).
 
 ### Meta
 - `GET /api/meta` → `{ first_operation_date: string | null; today: string }`. Use `first_operation_date` for the "all time" period.
@@ -155,6 +195,8 @@ interface ReturnData {
 - Fiat: official CBR rates.
 - Crypto: Binance spot pair `<SYMBOL>USDT`, USDT = 1 USD. The value in RUB/EUR = price in USD × CBR rate.
   Past dates use the daily close (UTC). Today uses the live price.
+- Securities: MOEX ISS, daily close on the primary board; today: live price. A security that does not trade
+  any more (for example, frozen funds) keeps its last exchange price.
 - Rates and prices are stored in the market data database `data/market.db`.
   Past years are downloaded once; the current year is downloaded again once per day
   (not again after a restart on the same day).

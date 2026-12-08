@@ -9,6 +9,8 @@ Tables:
   (cbr: RUB for 1 unit; binance: USD for 1 unit, daily close).
 - loaded_years(source, symbol, year, complete, loaded_on): what was downloaded.
   `complete = 1` for a past year (it does not change any more).
+- docs(source, key, value, loaded_on): small JSON documents (for example, MOEX data
+  about a security), so a restart does not need the source.
 """
 
 from __future__ import annotations
@@ -39,6 +41,13 @@ CREATE TABLE IF NOT EXISTS loaded_years (
     complete  INTEGER NOT NULL,
     loaded_on TEXT NOT NULL,
     PRIMARY KEY (source, symbol, year)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS docs (
+    source    TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    value     TEXT NOT NULL,
+    loaded_on TEXT NOT NULL,
+    PRIMARY KEY (source, key)
 ) WITHOUT ROWID;
 """
 
@@ -99,6 +108,21 @@ class MarketDataStore:
                 c.execute("ROLLBACK")
                 raise
             c.execute("COMMIT")
+
+    def read_doc(self, source: str, key: str) -> tuple[object, date] | None:
+        """(value, loaded_on) of a saved JSON document, or None."""
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT value, loaded_on FROM docs WHERE source = ? AND key = ?", (source, key)
+            ).fetchone()
+        return (json.loads(r[0]), date.fromisoformat(r[1])) if r else None
+
+    def save_doc(self, source: str, key: str, value: object, loaded_on: date) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO docs (source, key, value, loaded_on) VALUES (?, ?, ?, ?)",
+                (source, key, json.dumps(value, ensure_ascii=False), loaded_on.isoformat()),
+            )
 
     def stats(self) -> list[dict]:
         """What is in the database: one row per (source, symbol)."""

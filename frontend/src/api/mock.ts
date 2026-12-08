@@ -2,7 +2,7 @@
 // server. Enabled only by `npm run dev:mock` (VITE_MOCK=1 in dev mode).
 // Add `?empty` to the URL to start with no data. Numbers are fake.
 import { ApiError, setTransport, type Transport } from './client';
-import { isFiat, type Account, type Asset, type Currency, type HistoryPoint, type Kind, type NewOperation, type Operation, type ReturnData } from './types';
+import { isFiat, isSecurity, type Account, type Asset, type Currency, type HistoryPoint, type ImportResult, type Kind, type NewOperation, type Operation, type ReturnData, type Security } from './types';
 import { addMonths, daysBetween, parseISO, toISO, todayISO } from '../lib/dates';
 
 let accounts: Account[] = [];
@@ -39,8 +39,24 @@ function priceUsd(asset: Asset, date: string): number | null {
   return p;
 }
 
+// Fake securities (MOEX): price in RUB for 1 piece (bonds with accrued interest).
+const SECURITIES: (Security & { base: number })[] = [
+  { isin: 'RU000A1038V6', name: 'ОФЗ 26238', kind: 'bond', base: 620 },
+  { isin: 'RU000A10D533', name: 'Облигация БО-01 (пример)', kind: 'bond', base: 1004 },
+  { isin: 'RU000A1034U7', name: 'Фонд денежного рынка (пример)', kind: 'fund', base: 1.6 },
+];
+/** Names are "known from imports": the mock imports the last one only by POST /import/alfa. */
+const knownSecurities = new Set(['RU000A1038V6', 'RU000A10D533']);
+function securityRub(isin: Asset, date: string): number | null {
+  const s = SECURITIES.find((x) => x.isin === isin);
+  if (!s) return null;
+  const t = daysBetween('2024-01-01', date);
+  return s.base * (1 + 0.03 * Math.sin(t / 50 + s.base) + t * 0.00005);
+}
+
 function toCur(amount: number, asset: Asset, cur: Currency, date: string): number {
   if (isFiat(asset)) return (amount * rubPer(asset, date)) / rubPer(cur, date);
+  if (isSecurity(asset)) return (amount * (securityRub(asset, date) ?? 0)) / rubPer(cur, date);
   const p = priceUsd(asset, date) ?? 0;
   return (amount * p * rubPer('USD', date)) / rubPer(cur, date);
 }
@@ -52,7 +68,7 @@ function balances(accountId: string, on: string): Record<Asset, number> {
     if (o.account_id !== accountId || o.date > on) continue;
     const a = parseFloat(o.amount);
     if (o.type === 'deposit' || o.type === 'income' || o.type === 'tax_refund') add(o.currency, a);
-    else if (o.type === 'withdrawal') add(o.currency, -a);
+    else if (o.type === 'withdrawal' || o.type === 'expense') add(o.currency, -a);
     else {
       add(o.currency, -a);
       add(o.bought_currency!, parseFloat(o.bought_amount!));
@@ -71,7 +87,8 @@ function anyNegative(): string | null {
   for (const a of accounts)
     for (const d of dates) {
       const b = balances(a.id, d);
-      for (const k of Object.keys(b)) if (b[k] < -1e-9) return `Недостаточно средств: баланс ${k} на счёте «${a.name}» станет отрицательным на ${d}`;
+      // Brokerage: fiat can be negative (margin).
+      for (const k of Object.keys(b)) if (b[k] < -1e-9 && !(a.kind === 'brokerage' && isFiat(k))) return `Недостаточно средств: баланс ${k} на счёте «${a.name}» станет отрицательным на ${d}`;
     }
   return null;
 }
@@ -105,11 +122,14 @@ function lots(on: string, cur: Currency): Map<string, Map<Asset, Lot>> {
     const l = get(o.account_id, o.currency);
     if (o.type === 'deposit') {
       const moved = o.transfer_id !== null ? moving.get(o.transfer_id) : undefined;
+      const given = o.cost_amount !== null && o.cost_currency ? parseFloat(o.cost_amount) * unit(o.cost_currency, o.date) : undefined;
       l.qty += a;
-      l.cost += moved ?? a * unit(o.currency, o.date);
+      l.cost += moved ?? given ?? a * unit(o.currency, o.date);
     } else if (o.type === 'income' || o.type === 'tax_refund') {
       l.qty += a;
       l.cost += a * unit(o.currency, o.date);
+    } else if (o.type === 'expense') {
+      take(l, a);
     } else if (o.type === 'withdrawal') {
       const c = take(l, a);
       if (o.transfer_id !== null) moving.set(o.transfer_id, c);
@@ -131,6 +151,7 @@ function position(asset: Asset, l: Lot, on: string, cur: Currency) {
   return {
     amount: isFiat(asset) ? s2(l.qty) : q8(l.qty),
     currency: asset,
+    name: knownSecurities.has(asset) ? SECURITIES.find((x) => x.isin === asset)?.name ?? null : null,
     value: s2(value),
     avg_price: same || l.qty <= 0 ? null : (l.cost / l.qty).toFixed(l.cost / l.qty < 1 ? 8 : 2),
     cost: s2(cost),
@@ -146,8 +167,8 @@ function dietz(ids: string[], start: string, end: string, cur: Currency, externa
   let flows = 0;
   let weighted = 0;
   for (const o of ops) {
-    // Exchange, income and tax refund are not flows (they are profit).
-    if (!ids.includes(o.account_id) || o.date <= start || o.date > end || o.type === 'exchange' || o.type === 'income' || o.type === 'tax_refund') continue;
+    // Exchange, income, tax refund and expense are not flows (they are profit or loss).
+    if (!ids.includes(o.account_id) || o.date <= start || o.date > end || o.type === 'exchange' || o.type === 'income' || o.type === 'tax_refund' || o.type === 'expense') continue;
     if (external && o.counterparty && ids.includes(o.counterparty)) continue;
     const f = toCur(parseFloat(o.amount), o.currency, cur, o.date) * (o.type === 'deposit' ? 1 : -1);
     flows += f;
@@ -208,7 +229,18 @@ function sortOps() {
 }
 
 type Draft = Partial<Operation> & Pick<Operation, 'account_id' | 'type' | 'date' | 'amount' | 'currency'>;
-const blank = { bought_amount: null, bought_currency: null, fee_amount: null, fee_currency: null, counterparty: null, transfer_id: null, note: '' };
+const blank = {
+  bought_amount: null,
+  bought_currency: null,
+  fee_amount: null,
+  fee_currency: null,
+  counterparty: null,
+  transfer_id: null,
+  note: '',
+  cost_amount: null,
+  cost_currency: null,
+  external_id: null,
+};
 
 function seed() {
   const today = todayISO();
@@ -222,6 +254,7 @@ function seed() {
   const safe = mk('Валютная заначка', 'cash');
   const bybit = mk('Bybit', 'crypto');
   const ledger = mk('Ledger', 'crypto');
+  const broker = mk('Альфа-Инвестиции', 'brokerage');
   const add = (o: Draft) => ops.push({ id: nextOp++, ...blank, ...o });
   const transfer = (from: string, to: string, date: string, amount: string, currency: Asset) => {
     const t = nextTransfer++;
@@ -253,6 +286,14 @@ function seed() {
   transfer(bybit, ledger, d(5, 22), '0.012', 'BTC');
   add({ account_id: bybit, type: 'withdrawal', date: d(3, 7), amount: '100', currency: 'USDT', fee_amount: '1', fee_currency: 'USDT', note: 'Вывод на карту' });
   add({ account_id: ledger, type: 'income', date: d(1, 20), amount: '15', currency: 'TON', note: 'Airdrop' });
+  // Brokerage: two bonds, a coupon, a fee and margin (negative RUB).
+  const ext = (id: string) => `alfa:mock:${id}`;
+  add({ account_id: broker, type: 'deposit', date: d(6, 2), amount: '100000.00', currency: 'RUB', external_id: ext('in1') });
+  add({ account_id: broker, type: 'exchange', date: d(6, 3), amount: '61800.00', currency: 'RUB', bought_amount: '100', bought_currency: 'RU000A1038V6', fee_amount: '18.54', fee_currency: 'RUB', external_id: ext('t1') });
+  add({ account_id: broker, type: 'exchange', date: d(5, 10), amount: '50300.00', currency: 'RUB', bought_amount: '50', bought_currency: 'RU000A10D533', note: 'В долг (маржа)', external_id: ext('t2') });
+  add({ account_id: broker, type: 'income', date: d(3, 15), amount: '3490.00', currency: 'RUB', note: 'Купон ОФЗ 26238', external_id: ext('c1') });
+  add({ account_id: broker, type: 'expense', date: d(2, 1), amount: '215.40', currency: 'RUB', note: 'Проценты по марже', external_id: ext('m1') });
+  add({ account_id: broker, type: 'deposit', date: d(1, 12), amount: '10', currency: 'RU000A10D533', cost_amount: '9900.00', cost_currency: 'RUB', note: 'Перевод от другого брокера' });
   sortOps();
 }
 
@@ -265,22 +306,64 @@ function checkRules(b: NewOperation) {
   const assets: Asset[] = [b.currency];
   if (b.type === 'exchange') assets.push(b.bought_currency);
   if ((b.type === 'withdrawal' || b.type === 'exchange') && b.fee_currency) assets.push(b.fee_currency);
-  for (const a of assets) if (!isFiat(a) && priceUsd(a, todayISO()) === null) throw new ApiError(422, `Нет цены для монеты ${a}`);
+  for (const a of assets) {
+    if (isFiat(a)) continue;
+    if (isSecurity(a) ? securityRub(a, todayISO()) === null : priceUsd(a, todayISO()) === null)
+      throw new ApiError(422, isSecurity(a) ? `Нет цены для бумаги ${a}` : `Нет цены для монеты ${a}`);
+  }
+  if (b.type === 'deposit' && (b.cost_amount === undefined) !== (b.cost_currency === undefined))
+    throw new ApiError(422, 'Укажите и сумму, и валюту цены покупки');
   if (b.type === 'transfer') {
     const from = acc(b.from_account);
     const to = acc(b.to_account);
     if ((from.kind === 'cash' || to.kind === 'cash') && !isFiat(b.currency))
       throw new ApiError(422, 'На счёт с наличными можно переводить только RUB, USD или EUR');
+    if (!isFiat(b.currency) && from.kind !== to.kind) throw new ApiError(422, 'Этот актив нельзя перевести на счёт другого типа');
     return;
   }
   const a = acc(b.account_id);
   if (b.type === 'tax_refund' && !isFiat(b.currency)) throw new ApiError(422, 'Возврат налога можно записать только в RUB, USD или EUR');
+  if (a.kind === 'brokerage' && assets.some((x) => !isFiat(x) && !isSecurity(x)))
+    throw new ApiError(422, 'На брокерском счёте допустимы только RUB, USD, EUR и ценные бумаги (ISIN)');
+  if (a.kind === 'crypto' && assets.some(isSecurity)) throw new ApiError(422, 'Ценные бумаги допустимы только на брокерском счёте');
   if (a.kind === 'cash') {
     if (b.type === 'income') throw new ApiError(422, 'Доход можно записать только на криптосчёт');
     if (assets.some((x) => !isFiat(x))) throw new ApiError(422, 'На счёте с наличными допустимы только RUB, USD и EUR');
     if ((b.type === 'withdrawal' || b.type === 'exchange') && b.fee_amount) throw new ApiError(422, 'Комиссия допустима только на криптосчёте');
   }
 }
+
+/** Operations for a request body. A transfer gets two ids (withdrawal, deposit) and a transfer id. */
+function makeOps(b: NewOperation, id: number, id2: number, transferId: number | null): Operation[] {
+  const base = { ...blank, date: b.date, amount: b.amount, currency: b.currency, note: b.note ?? '' };
+  if (b.type === 'transfer') {
+    return [
+      { ...base, id, account_id: b.from_account, type: 'withdrawal', counterparty: b.to_account, transfer_id: transferId },
+      { ...base, id: id2, account_id: b.to_account, type: 'deposit', counterparty: b.from_account, transfer_id: transferId },
+    ];
+  }
+  if (b.type === 'exchange') {
+    return [
+      {
+        ...base,
+        id,
+        account_id: b.account_id,
+        type: 'exchange',
+        bought_amount: b.bought_amount,
+        bought_currency: b.bought_currency,
+        fee_amount: b.fee_amount ?? null,
+        fee_currency: b.fee_currency ?? null,
+      },
+    ];
+  }
+  if (b.type === 'withdrawal')
+    return [{ ...base, id, account_id: b.account_id, type: 'withdrawal', fee_amount: b.fee_amount ?? null, fee_currency: b.fee_currency ?? null }];
+  if (b.type === 'deposit')
+    return [{ ...base, id, account_id: b.account_id, type: 'deposit', cost_amount: b.cost_amount ?? null, cost_currency: b.cost_currency ?? null }];
+  return [{ ...base, id, account_id: b.account_id, type: b.type }];
+}
+
+let importCount = 0;
 
 const handle = async (method: string, path: string, body: unknown): Promise<unknown> => {
   await new Promise((r) => setTimeout(r, 250 + Math.random() * 250));
@@ -297,7 +380,7 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
   if (method === 'GET' && p === '/accounts') return accounts;
   if (method === 'POST' && p === '/accounts') {
     const { name, kind } = body as { name: string; kind: Kind };
-    if (kind !== 'cash' && kind !== 'crypto') throw new ApiError(422, 'Этот тип счёта пока не поддерживается');
+    if (kind !== 'cash' && kind !== 'crypto' && kind !== 'brokerage') throw new ApiError(422, 'Этот тип счёта пока не поддерживается');
     const a = { id: `acc${nextAcc++}`, name, kind };
     accounts.push(a);
     return a;
@@ -324,32 +407,7 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
     const b = body as NewOperation;
     checkRules(b);
     const before = ops;
-    const base = { ...blank, date: b.date, amount: b.amount, currency: b.currency, note: b.note ?? '' };
-    let created: Operation[];
-    if (b.type === 'transfer') {
-      const t = nextTransfer++;
-      created = [
-        { ...base, id: nextOp++, account_id: b.from_account, type: 'withdrawal', counterparty: b.to_account, transfer_id: t },
-        { ...base, id: nextOp++, account_id: b.to_account, type: 'deposit', counterparty: b.from_account, transfer_id: t },
-      ];
-    } else if (b.type === 'exchange') {
-      created = [
-        {
-          ...base,
-          id: nextOp++,
-          account_id: b.account_id,
-          type: 'exchange',
-          bought_amount: b.bought_amount,
-          bought_currency: b.bought_currency,
-          fee_amount: b.fee_amount ?? null,
-          fee_currency: b.fee_currency ?? null,
-        },
-      ];
-    } else if (b.type === 'withdrawal') {
-      created = [{ ...base, id: nextOp++, account_id: b.account_id, type: 'withdrawal', fee_amount: b.fee_amount ?? null, fee_currency: b.fee_currency ?? null }];
-    } else {
-      created = [{ ...base, id: nextOp++, account_id: b.account_id, type: b.type }];
-    }
+    const created = makeOps(b, nextOp++, b.type === 'transfer' ? nextOp++ : 0, b.type === 'transfer' ? nextTransfer++ : null);
     ops = [...created, ...ops];
     sortOps();
     const neg = anyNegative();
@@ -358,6 +416,27 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
       throw new ApiError(422, neg);
     }
     return created;
+  }
+  m = p.match(/^\/operations\/(\d+)$/);
+  if (m && method === 'PUT') {
+    const b = body as NewOperation;
+    const o = ops.find((x) => x.id === Number(m![1]));
+    if (!o) throw new ApiError(404, 'Операция не найдена');
+    if ((o.transfer_id !== null) !== (b.type === 'transfer')) throw new ApiError(422, 'Перевод нельзя превратить в другую операцию и наоборот');
+    checkRules(b);
+    const before = ops;
+    const sides = o.transfer_id !== null ? ops.filter((x) => x.transfer_id === o.transfer_id) : [o];
+    const from = sides.find((x) => x.type === 'withdrawal') ?? sides[0];
+    const to = sides.find((x) => x !== from) ?? from;
+    const changed = makeOps(b, from.id, to.id, o.transfer_id).map((x) => ({ ...x, external_id: sides.find((y) => y.id === x.id)?.external_id ?? null }));
+    ops = [...changed, ...ops.filter((x) => !sides.includes(x))];
+    sortOps();
+    const neg = anyNegative();
+    if (neg) {
+      ops = before;
+      throw new ApiError(422, neg);
+    }
+    return changed;
   }
   m = p.match(/^\/operations\/(\d+)$/);
   if (m && method === 'DELETE') {
@@ -428,12 +507,12 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
     const qty: Record<string, number> = {};
     for (const a of accounts) {
       const b = balances(a.id, today);
-      for (const k of Object.keys(b)) if (!isFiat(k)) qty[k] = (qty[k] ?? 0) + b[k];
+      for (const k of Object.keys(b)) if (!isFiat(k) && !isSecurity(k)) qty[k] = (qty[k] ?? 0) + b[k]; // crypto only
     }
     const yesterday = toISO(new Date(parseISO(today).getTime() - 86_400_000));
     const L = lots(today, cur);
     const costBy: Record<string, number> = {};
-    for (const m of L.values()) for (const [a, l] of m) costBy[a] = (costBy[a] ?? 0) + l.cost;
+    for (const lm of L.values()) for (const [a, l] of lm) costBy[a] = (costBy[a] ?? 0) + l.cost;
     const minute = new Date(Math.floor(Date.now() / 60000) * 60000);
     return {
       currency: cur,
@@ -456,9 +535,45 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
       }),
     };
   }
+  if (method === 'GET' && p === '/securities') {
+    return SECURITIES.filter((x) => knownSecurities.has(x.isin)).map(({ isin, name, kind }) => ({ isin, name, kind }));
+  }
+  if (method === 'GET' && p === '/securities/check') {
+    const isin = (q('isin') ?? '').trim().toUpperCase();
+    const pr = isSecurity(isin) ? securityRub(isin, today) : null;
+    const name = pr === null ? null : SECURITIES.find((x) => x.isin === isin)?.name ?? null;
+    return { isin, ok: pr !== null, name, price: pr === null ? null : s2(pr) };
+  }
+  if (method === 'POST' && p === '/import/alfa') {
+    const a = accounts.find((x) => x.id === q('account_id'));
+    if (!a) throw new ApiError(404, 'Счёт не найден');
+    if (a.kind !== 'brokerage') throw new ApiError(422, 'Отчёт брокера можно загрузить только в брокерский счёт');
+    if (!(body instanceof Blob) || body.size === 0) throw new ApiError(422, 'Пустой файл');
+    // Fake import: the first upload adds a fund purchase and a coupon; next uploads add nothing.
+    const start = addMonths(today, -1);
+    const added: Operation[] = [];
+    if (importCount++ === 0) {
+      knownSecurities.add('RU000A1034U7');
+      added.push(
+        { ...blank, id: nextOp++, account_id: a.id, type: 'exchange', date: start, amount: '1600.00', currency: 'RUB', bought_amount: '1000', bought_currency: 'RU000A1034U7', external_id: 'alfa:mock:t3' },
+        { ...blank, id: nextOp++, account_id: a.id, type: 'income', date: today, amount: '1250.00', currency: 'RUB', note: 'Купон', external_id: 'alfa:mock:c2' },
+      );
+      ops = [...added, ...ops];
+      sortOps();
+    }
+    const result: ImportResult = {
+      added: added.length,
+      skipped: importCount === 1 ? 5 : 7,
+      securities: 3,
+      period: [start, today],
+      warnings: ['Строка 42: неизвестный тип операции «Перевод ЦБ» — пропущена'],
+      mismatches: [{ asset: 'RUB', expected: '-38210.48', actual: '-38110.48' }],
+    };
+    return result;
+  }
   if (method === 'GET' && p === '/prices/check') {
     const asset = (q('asset') ?? '').toUpperCase();
-    const pu = priceUsd(asset, today);
+    const pu = isSecurity(asset) ? null : priceUsd(asset, today);
     return { asset, ok: pu !== null, price_usd: pu === null ? null : pu.toFixed(pu < 1 ? 8 : 2) };
   }
   if (method === 'GET' && p === '/rates/cbr/latest') {

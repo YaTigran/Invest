@@ -1,4 +1,4 @@
-"""Crypto prices (Binance) and a rate provider for fiat + crypto."""
+"""Crypto prices (Binance) and a rate provider for fiat + crypto + securities."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Callable, Protocol
 
 from invest.fx import RateProvider
-from invest.money import Asset, Currency, is_fiat
+from invest.money import Asset, Currency, is_fiat, is_security
 from invest.marketdata import MarketDataStore
 from invest.yearcache import NETWORK_ERRORS, YearSeriesCache
 
@@ -164,19 +164,31 @@ class BinancePriceProvider:
         raise AssertionError("unreachable")
 
 
+class SecurityPrices(Protocol):
+    def price_rub(self, isin: str, on: date) -> Decimal:
+        """RUB for 1 piece at the end of day `on` (bonds: with accrued interest)."""
+        ...
+
+
 class MarketRates:
-    """RateProvider for fiat and crypto: RUB for 1 unit of any asset.
+    """RateProvider for fiat, crypto and securities: RUB for 1 unit of any asset.
 
     Fiat: from `fiat` (CBR). Crypto: price in USD × CBR rate of USD on the same date.
+    Securities (ISIN): RUB for 1 piece from `securities` (MOEX).
     """
 
-    def __init__(self, fiat: RateProvider, crypto: CryptoPriceProvider):
+    def __init__(self, fiat: RateProvider, crypto: CryptoPriceProvider, securities: SecurityPrices | None = None):
         self.fiat = fiat
         self.crypto = crypto
+        self.securities = securities
 
     def rate(self, currency: Asset, on: date) -> Decimal:
         if is_fiat(currency):
             return self.fiat.rate(Currency(currency), on)
+        if is_security(currency):
+            if self.securities is None:
+                raise LookupError(f"Нет источника цен ценных бумаг для {currency}")
+            return self.securities.price_rub(currency, on)
         return self.crypto.price_usd(currency, on) * self.fiat.rate(Currency.USD, on)
 
 

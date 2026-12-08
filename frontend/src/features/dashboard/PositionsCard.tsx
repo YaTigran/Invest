@@ -1,6 +1,6 @@
 import { HelpCircle } from 'lucide-react';
-import { isFiat, type Currency, type Position, type Prices } from '../../api/types';
-import { CoinIcon } from '../../components/CoinIcon';
+import { isFiat, isSecurity, type Currency, type Position, type Prices, type Security } from '../../api/types';
+import { CoinIcon, securityKindLabel } from '../../components/CoinIcon';
 import { Delta } from '../../components/Delta';
 import { pnlClass } from '../../components/HoldingChip';
 import { LiveBadge } from '../../components/LiveBadge';
@@ -9,7 +9,8 @@ import { Skeleton } from '../../components/ui/Skeleton';
 import { cn } from '../../components/ui/cn';
 import { slotColor } from '../../lib/colors';
 import { dateLong } from '../../lib/dates';
-import { assetAmount, CURRENCY_NAME, money, percent, price, toNumber } from '../../lib/format';
+import { assetAmount, assetName, CURRENCY_NAME, money, percent, price, sign, toNumber } from '../../lib/format';
+import { useSecurities } from '../../lib/securities';
 
 const th = 'px-4 py-2.5 text-xs font-medium text-muted';
 
@@ -19,6 +20,20 @@ export const AVG_PRICE_HELP =
 export const COIN_NAME: Record<string, string> = {
   BTC: 'Bitcoin', ETH: 'Ethereum', USDT: 'Tether', USDC: 'USD Coin', SOL: 'Solana', TON: 'Toncoin', BNB: 'BNB', XRP: 'XRP', DOGE: 'Dogecoin', TRX: 'TRON',
 };
+
+/**
+ * Title and secondary text of an asset: a security shows its name (ISIN below),
+ * fiat and crypto show the code (full name below).
+ */
+export function assetTitles(p: Pick<Position, 'currency' | 'name'>, sec?: Security): { title: string; sub: string } {
+  const a = p.currency;
+  if (isFiat(a)) return { title: a, sub: CURRENCY_NAME[a as Currency] };
+  if (isSecurity(a)) {
+    const name = p.name ?? sec?.name;
+    return { title: assetName(a, name), sub: name ? a : securityKindLabel(sec?.kind) };
+  }
+  return { title: a, sub: COIN_NAME[a] ?? 'Криптовалюта' };
+}
 
 interface Props {
   positions: Position[] | undefined;
@@ -37,11 +52,14 @@ interface Props {
  * price, value and unrealised P&L. Crypto rows add the live price and 24 h change.
  */
 export function PositionsCard({ positions, prices, currency, on, live, dim, assetSlots, dark }: Props) {
+  const securities = useSecurities();
   const priceBy = new Map((live ? prices?.assets ?? [] : []).map((p) => [p.asset, p]));
   const rows = positions ? [...positions].filter((p) => toNumber(p.amount) !== 0).sort((a, b) => toNumber(b.value) - toNumber(a.value)) : undefined;
   if (rows && rows.length === 0) return null;
-  const hasCrypto = !!rows?.some((r) => !isFiat(r.currency));
-  const total = rows?.reduce((sum, r) => sum + toNumber(r.value), 0) ?? 0;
+  const hasCrypto = !!rows?.some((r) => !isFiat(r.currency) && !isSecurity(r.currency));
+  const hasSecurities = !!rows?.some((r) => isSecurity(r.currency));
+  // Shares are of the assets only: a negative position (margin debt) is not a share.
+  const total = rows?.reduce((sum, r) => sum + Math.max(0, toNumber(r.value)), 0) ?? 0;
 
   return (
     <div className={cn('card overflow-hidden shadow-card transition-opacity duration-200', dim && 'opacity-60')}>
@@ -51,6 +69,7 @@ export function PositionsCard({ positions, prices, currency, on, live, dim, asse
           <p className="mt-0.5 text-[13px] text-muted">
             Весь портфель по активам{on ? `, на ${dateLong(on)}` : ''} · в {currency}
             {hasCrypto && ' · крипта по ценам Binance'}
+            {hasSecurities && ' · бумаги по ценам MOEX'}
           </p>
         </div>
         {live && hasCrypto && prices && <LiveBadge at={prices.updated_at} />}
@@ -91,20 +110,26 @@ export function PositionsCard({ positions, prices, currency, on, live, dim, asse
                 const same = r.currency === currency;
                 // Current price: live crypto price, else value / quantity (display only).
                 const now = live24 ? live24.price : same ? null : String(toNumber(r.value) / toNumber(r.amount));
-                const fiat = isFiat(r.currency);
+                const negative = sign(r.amount) < 0;
+                const sec = securities.get(r.currency);
+                const { title, sub } = assetTitles(r, sec);
                 return (
                   <tr key={r.currency} className="border-b border-line transition-colors last:border-0 hover:bg-surface-2/40">
                     <td className="py-3 pl-6 pr-4">
                       <div className="flex items-center gap-3">
-                        <CoinIcon asset={r.currency} />
-                        <div>
-                          <div className="font-semibold tracking-tight">{r.currency}</div>
-                          <div className="text-xs text-subtle">{fiat ? CURRENCY_NAME[r.currency as Currency] : COIN_NAME[r.currency] ?? 'Криптовалюта'}</div>
+                        <CoinIcon asset={r.currency} kind={sec?.kind} />
+                        <div className="min-w-0">
+                          <div className="max-w-[240px] truncate font-semibold tracking-tight" title={title}>
+                            {title}
+                          </div>
+                          <div className="num text-xs text-subtle">{negative ? `${sub} · маржа` : sub}</div>
                         </div>
                       </div>
                     </td>
-                    <td className="num px-4 py-3 text-right text-muted">{assetAmount(r.amount, r.currency)}</td>
-                    <td className="num px-4 py-3 text-right">{r.avg_price !== null ? price(r.avg_price, currency) : <span className="text-subtle">—</span>}</td>
+                    <td className={cn('num px-4 py-3 text-right', negative ? 'text-down' : 'text-muted')}>{assetAmount(r.amount, r.currency)}</td>
+                    <td className="num px-4 py-3 text-right">
+                      {r.avg_price !== null && !negative ? price(r.avg_price, currency) : <span className="text-subtle">—</span>}
+                    </td>
                     <td className="px-4 py-3 text-right">
                       {now !== null ? (
                         <>
@@ -121,11 +146,17 @@ export function PositionsCard({ positions, prices, currency, on, live, dim, asse
                       </td>
                     )}
                     <td className="px-4 py-3">
-                      <ShareCell share={total > 0 ? toNumber(r.value) / total : 0} color={slotColor(assetSlots[r.currency], dark)} />
+                      {negative ? (
+                        <span className="text-xs text-subtle" title="Долг брокеру не входит в доли активов">
+                          долг, не в долях
+                        </span>
+                      ) : (
+                        <ShareCell share={total > 0 ? toNumber(r.value) / total : 0} color={slotColor(assetSlots[r.currency], dark)} />
+                      )}
                     </td>
-                    <td className="num px-4 py-3 text-right font-medium">{money(r.value, currency)}</td>
+                    <td className={cn('num px-4 py-3 text-right font-medium', negative && 'text-down')}>{money(r.value, currency)}</td>
                     <td className="py-3 pl-4 pr-6 text-right">
-                      {same ? (
+                      {same || negative ? (
                         <span className="text-subtle">—</span>
                       ) : (
                         <>

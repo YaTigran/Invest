@@ -1,6 +1,7 @@
 """Currencies, assets and money amounts.
 
-An asset is a fiat currency (RUB, USD, EUR) or a crypto symbol (BTC, ETH, ...).
+An asset is a fiat currency (RUB, USD, EUR), a crypto symbol (BTC, ETH, ...)
+or a security, identified by its ISIN (RU000A10D533).
 `Money` holds an amount of any asset. Report currencies are only fiat (`Currency`).
 """
 
@@ -34,6 +35,31 @@ def normalize_asset(code: str) -> Asset:
 
 def is_fiat(asset: Asset) -> bool:
     return asset in Currency.__members__
+
+
+_ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+
+
+def is_security(asset: Asset) -> bool:
+    """True if `asset` is an ISIN (a security: bond, share, fund) with a valid check digit.
+
+    Securities use the ISIN as the asset code. The check digit makes a clash with
+    a crypto symbol of 12 characters practically impossible.
+    """
+    code = str(asset)
+    if not _ISIN_RE.match(code):
+        return False
+    # ISO 6166: letters -> numbers (A=10 ... Z=35), then the Luhn check over all digits.
+    digits = "".join(str(int(ch, 36)) for ch in code[:-1])
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2 == 0:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (10 - total % 10) % 10 == int(code[-1])
 
 
 @dataclass(frozen=True, slots=True)

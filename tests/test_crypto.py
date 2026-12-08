@@ -126,7 +126,7 @@ def test_api_crypto_flow(client):
     holdings = {h["currency"]: h for h in s["accounts"][0]["holdings"]}
     # 0.02 BTC: 800 USDT (fee 0.0001 BTC taken from the bought BTC) + staking 0.0001 BTC at 40000
     assert holdings["BTC"] == {
-        "amount": "0.02", "currency": "BTC", "value": "1000.00",
+        "amount": "0.02", "currency": "BTC", "name": None, "value": "1000.00",
         "avg_price": "40200.00", "cost": "804.00", "pnl": "196.00", "pnl_rate": "0.243781",
     }
     assert holdings["USDT"]["value"] == "200.00"

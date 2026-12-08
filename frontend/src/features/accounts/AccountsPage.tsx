@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react';
-import { ArrowRight, Pencil, Plus, Trash2, WalletCards } from 'lucide-react';
+import { ArrowRight, FileUp, Pencil, Plus, Trash2, WalletCards } from 'lucide-react';
 import { api, ApiError } from '../../api/client';
 import type { Account } from '../../api/types';
 import { AccountAvatar, KindBadge } from '../../components/KindBadge';
@@ -15,12 +15,14 @@ import { seriesColors } from '../../lib/colors';
 import { money } from '../../lib/format';
 import { useApi } from '../../lib/useApi';
 import { RenameAccountDialog } from './AccountDialogs';
+import { ImportReportDialog } from './ImportReportDialog';
 
 export function AccountsPage({ onOpenOperations }: { onOpenOperations: (accountId: string) => void }) {
   const { accounts, accountsLoading, slots, theme, currency, version, bump, setCreateAccountOpen } = useApp();
   const toast = useToast();
   const [renaming, setRenaming] = useState<Account | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
+  const [importing, setImporting] = useState<Account | null>(null);
   const palette = seriesColors(theme === 'dark');
 
   // Current values for each account (optional decoration).
@@ -35,7 +37,7 @@ export function AccountsPage({ onOpenOperations }: { onOpenOperations: (accountI
       <div className="flex items-end justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Счета</h1>
-          <p className="mt-1 text-[13px] text-muted">Части портфеля: наличные и криптовалюта. Вклады и брокерские счета — скоро.</p>
+          <p className="mt-1 text-[13px] text-muted">Части портфеля: наличные, криптовалюта и брокерские счета. Вклады — скоро.</p>
         </div>
         {accounts && accounts.length > 0 && (
           <Button variant="primary" onClick={() => setCreateAccountOpen(true)}>
@@ -90,11 +92,18 @@ export function AccountsPage({ onOpenOperations }: { onOpenOperations: (accountI
                       )}
                     </div>
                   </div>
+                  {a.kind === 'brokerage' && (
+                    <Button size="sm" variant="ghost" title="Загрузить отчёт брокера (XML)" onClick={() => setImporting(a)}>
+                      <FileUp className="h-4 w-4" />
+                      Загрузить отчёт брокера (XML)
+                    </Button>
+                  )}
                   <KindBadge kind={a.kind} />
                   <div className="num w-40 text-right text-sm font-medium">
                     {s ? money(s.value, currency) : <Skeleton className="ml-auto h-4 w-24" />}
                   </div>
                   <div className="flex items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+
                     <Button size="icon" variant="ghost" title="Операции счёта" aria-label="Операции счёта" onClick={() => onOpenOperations(a.id)}>
                       <ArrowRight className="h-4 w-4" />
                     </Button>
@@ -120,6 +129,7 @@ export function AccountsPage({ onOpenOperations }: { onOpenOperations: (accountI
       </div>
 
       <RenameAccountDialog account={renaming} onClose={() => setRenaming(null)} />
+      <ImportReportDialog account={importing} onClose={() => setImporting(null)} />
       <ConfirmDialog
         open={!!deleting}
         title={`Удалить счёт «${deleting?.name ?? ''}»?`}

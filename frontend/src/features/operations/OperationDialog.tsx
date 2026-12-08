@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { AlertCircle, ArrowDown, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Coins, Landmark, Loader2, Plus, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Coins, Landmark, Loader2, Plus, Receipt, RefreshCw, X } from 'lucide-react';
 import { api } from '../../api/client';
-import { isFiat, type Account, type Asset, type NewOperation } from '../../api/types';
+import { isFiat, isSecurity, type Account, type Asset, type Currency, type NewOperation } from '../../api/types';
 import { Button } from '../../components/ui/Button';
 import { Dialog } from '../../components/ui/Dialog';
 import { ErrorNote } from '../../components/ui/ErrorNote';
@@ -12,19 +12,28 @@ import { cn } from '../../components/ui/cn';
 import { useApp } from '../../lib/app';
 import { todayISO } from '../../lib/dates';
 import { normalizeAmount, sanitizeAmountInput } from '../../lib/decimal';
-import { amount as fmtAmount, assetSymbol, KIND_LABEL } from '../../lib/format';
-import { AssetPicker, useAssetCheck, type CheckState } from './AssetInput';
+import { amount as fmtAmount, assetSymbol, KIND_LABEL, price as fmtPrice } from '../../lib/format';
+import { assetAllowed, AssetPicker, useAssetCheck, type AssetMode, type CheckState } from './AssetInput';
 import { impliedRate } from './rate';
 
-type Tab = 'deposit' | 'withdrawal' | 'exchange' | 'income' | 'tax_refund' | 'transfer';
+type Tab = 'deposit' | 'withdrawal' | 'exchange' | 'income' | 'tax_refund' | 'expense' | 'transfer';
 
 /*
  * Rules by account kind (docs/api.md):
- *   cash:   fiat only; no income; no fee.
- *   crypto: fiat and crypto; income; optional fee on withdrawal/exchange.
- *   tax refund: any account, fiat only.
- *   transfer: any asset between crypto accounts; fiat only if a cash account takes part.
+ *   cash:      fiat only; no income; no fee.
+ *   crypto:    fiat and crypto; income; optional fee on withdrawal/exchange.
+ *   brokerage: fiat and securities (ISIN); income (coupons, dividends); optional fee;
+ *              fiat can go negative (margin) — the server checks it.
+ *   tax refund: any account, fiat only. Expense: any account.
+ *   deposit of a non-fiat asset: optional purchase price (cost).
+ *   transfer: any asset between crypto accounts; securities between brokerage accounts;
+ *             else fiat only.
  */
+
+/** Assets allowed for an account kind (`undefined`: no account yet). */
+function modeForKind(kind: Account['kind'] | undefined): AssetMode {
+  return kind === 'crypto' ? 'crypto' : kind === 'brokerage' ? 'security' : 'fiat';
+}
 
 function AmountField({
   id,
@@ -33,7 +42,7 @@ function AmountField({
   onChange,
   asset,
   onAsset,
-  allowCrypto,
+  mode,
   invalid,
   check,
 }: {
@@ -43,7 +52,7 @@ function AmountField({
   onChange: (v: string) => void;
   asset: Asset;
   onAsset: (a: Asset) => void;
-  allowCrypto: boolean;
+  mode: AssetMode;
   invalid?: boolean;
   check?: CheckState;
 }) {
@@ -58,7 +67,7 @@ function AmountField({
             id={id}
             inputMode="decimal"
             autoComplete="off"
-            placeholder="0,00"
+            placeholder={isSecurity(asset) ? '0' : '0,00'}
             value={value}
             invalid={invalid}
             onChange={(e) => onChange(sanitizeAmountInput(e.target.value))}
@@ -68,7 +77,13 @@ function AmountField({
             {asset ? assetSymbol(asset) : ''}
           </span>
         </div>
-        <AssetPicker id={`${id}-asset`} value={asset} onChange={onAsset} allowCrypto={allowCrypto} invalid={check?.status === 'bad'} />
+        <AssetPicker
+          id={`${id}-asset`}
+          value={asset}
+          onChange={onAsset}
+          mode={mode}
+          invalid={check?.status === 'bad' || (check?.status === 'invalid' && asset.length >= 12)}
+        />
       </div>
     </div>
   );
@@ -84,6 +99,17 @@ function CheckHint({ asset, check }: { asset: Asset; check: CheckState }) {
         </span>
       );
     case 'ok':
+      if (check.priceRub !== undefined)
+        return (
+          <span className="inline-flex max-w-[360px] items-baseline gap-1 text-muted" title={check.name ?? undefined}>
+            <span className="truncate">{check.name ?? asset}</span>
+            {check.priceRub && (
+              <span className="num whitespace-nowrap">
+                · 1 шт. ≈ <span className="font-medium text-fg">{fmtPrice(check.priceRub, 'RUB')}</span>
+              </span>
+            )}
+          </span>
+        );
       return check.priceUsd ? (
         <span className="num text-muted">
           1 {asset} ≈ <span className="font-medium text-fg">{fmtAmount(check.priceUsd, parseFloat(check.priceUsd) < 1 ? 6 : 2)} $</span>
@@ -96,6 +122,15 @@ function CheckHint({ asset, check }: { asset: Asset; check: CheckState }) {
         <span className="inline-flex items-center gap-1 text-down">
           <AlertCircle className="h-3 w-3" />
           Нет цены для {asset}
+        </span>
+      );
+    case 'invalid':
+      return asset.length < 12 ? (
+        <span className="text-subtle">ISIN — 12 символов</span>
+      ) : (
+        <span className="inline-flex items-center gap-1 text-down">
+          <AlertCircle className="h-3 w-3" />
+          Неверный ISIN
         </span>
       );
     case 'error':
@@ -134,7 +169,8 @@ export function OperationDialog() {
   const { addOperation, closeAddOperation, accounts, meta, bump } = useApp();
   const toast = useToast();
   const list = useMemo(() => accounts ?? [], [accounts]);
-  const cryptoAccounts = useMemo(() => list.filter((a) => a.kind === 'crypto'), [list]);
+  // Income: crypto (staking) and brokerage (coupons, dividends) accounts.
+  const incomeAccounts = useMemo(() => list.filter((a) => a.kind === 'crypto' || a.kind === 'brokerage'), [list]);
   const today = meta?.today ?? todayISO();
 
   const [tab, setTab] = useState<Tab>('deposit');
@@ -148,6 +184,9 @@ export function OperationDialog() {
   const [feeOn, setFeeOn] = useState(false);
   const [fee, setFee] = useState('');
   const [feeAsset, setFeeAsset] = useState<Asset>('USDT');
+  const [costOn, setCostOn] = useState(false);
+  const [cost, setCost] = useState('');
+  const [costCurrency, setCostCurrency] = useState<Currency>('RUB');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -158,6 +197,7 @@ export function OperationDialog() {
   const account = list.find((a) => a.id === accountId);
   const target = list.find((a) => a.id === toId);
   const isCrypto = account?.kind === 'crypto';
+  const isBrokerage = account?.kind === 'brokerage';
 
   // Reset the form each time the dialog opens.
   useEffect(() => {
@@ -172,12 +212,18 @@ export function OperationDialog() {
     setBought('');
     setFee('');
     setFeeOn(false);
+    setCostOn(false);
+    setCost('');
+    setCostCurrency('RUB');
     setNote('');
     setError(null);
     setTouched(false);
     if (acc?.kind === 'crypto') {
       setAsset('USDT');
       setBoughtAsset('BTC');
+    } else if (acc?.kind === 'brokerage') {
+      setAsset('RUB');
+      setBoughtAsset('');
     } else {
       setAsset('RUB');
       setBoughtAsset('USD');
@@ -211,6 +257,11 @@ export function OperationDialog() {
           setFee(show(op.fee_amount));
           setFeeAsset(op.fee_currency);
         }
+        if (op.cost_amount !== null && op.cost_currency) {
+          setCostOn(true);
+          setCost(show(op.cost_amount));
+          setCostCurrency(op.cost_currency);
+        }
         setNote(op.note);
       }
     }
@@ -218,27 +269,38 @@ export function OperationDialog() {
   }, [addOperation.open]);
 
   // Which assets are allowed now.
-  const allowCrypto =
-    tab === 'transfer' ? account?.kind === 'crypto' && target?.kind === 'crypto' : tab === 'tax_refund' ? false : isCrypto;
-  const allowFee = isCrypto && (tab === 'withdrawal' || tab === 'exchange');
-  const showIncome = cryptoAccounts.length > 0;
+  const mode: AssetMode =
+    tab === 'tax_refund'
+      ? 'fiat'
+      : tab === 'transfer'
+        ? account?.kind === target?.kind
+          ? modeForKind(account?.kind)
+          : 'fiat'
+        : modeForKind(account?.kind);
+  const allowCrypto = mode !== 'fiat';
+  const allowFee = (isCrypto || isBrokerage) && (tab === 'withdrawal' || tab === 'exchange');
+  const showIncome = incomeAccounts.length > 0;
+  // Purchase price: only for a deposit of a non-fiat asset from outside.
+  const allowCost = tab === 'deposit' && !!asset && !isFiat(asset);
 
-  // Income: only crypto accounts.
+  // Income: only crypto and brokerage accounts.
   useEffect(() => {
-    if (tab === 'income' && !isCrypto && cryptoAccounts[0]) setAccountId(cryptoAccounts[0].id);
-  }, [tab, isCrypto, cryptoAccounts]);
+    if (tab === 'income' && !incomeAccounts.some((a) => a.id === accountId) && incomeAccounts[0]) setAccountId(incomeAccounts[0].id);
+  }, [tab, accountId, incomeAccounts]);
 
-  // Drop crypto assets when the account does not allow them.
+  // Drop assets that the new mode does not allow. Runs only when the mode changes,
+  // so a partly typed ISIN is not reset while the user types.
   useEffect(() => {
-    if (allowCrypto) return;
-    if (!isFiat(asset)) setAsset(FIAT_DEFAULT);
-    if (!isFiat(boughtAsset)) setBoughtAsset('USD');
-  }, [allowCrypto, asset, boughtAsset]);
+    if (!assetAllowed(mode, asset)) setAsset(FIAT_DEFAULT);
+    if (!assetAllowed(mode, boughtAsset)) setBoughtAsset(mode === 'security' ? '' : mode === 'crypto' ? 'BTC' : 'USD');
+    if (!assetAllowed(mode, feeAsset)) setFeeAsset(FIAT_DEFAULT);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
 
   // Keep the two exchange assets different (fiat-only pills).
   useEffect(() => {
-    if (!allowCrypto && boughtAsset === asset) setBoughtAsset(asset === 'USD' ? 'RUB' : 'USD');
-  }, [allowCrypto, asset, boughtAsset]);
+    if (mode === 'fiat' && boughtAsset === asset) setBoughtAsset(asset === 'USD' ? 'RUB' : 'USD');
+  }, [mode, asset, boughtAsset]);
 
   // Keep transfer source and target different.
   useEffect(() => {
@@ -252,10 +314,11 @@ export function OperationDialog() {
   const amountN = normalizeAmount(amount);
   const boughtN = normalizeAmount(bought);
   const feeN = normalizeAmount(fee);
+  const costN = normalizeAmount(cost);
 
-  const assetCheck = useAssetCheck(asset, addOperation.open && allowCrypto);
-  const boughtCheck = useAssetCheck(boughtAsset, addOperation.open && allowCrypto && tab === 'exchange');
-  const feeCheck = useAssetCheck(feeAsset, addOperation.open && feeOn);
+  const assetCheck = useAssetCheck(asset, addOperation.open && allowCrypto, mode);
+  const boughtCheck = useAssetCheck(boughtAsset, addOperation.open && allowCrypto && tab === 'exchange', mode);
+  const feeCheck = useAssetCheck(feeAsset, addOperation.open && feeOn, mode);
 
   const rate = useMemo(
     () => (tab === 'exchange' && amountN && boughtN ? impliedRate(amountN, asset, boughtN, boughtAsset) : null),
@@ -264,25 +327,35 @@ export function OperationDialog() {
 
   const transferImpossible = tab === 'transfer' && list.length < 2;
 
+  const checkError = (a: Asset, c: CheckState): string | null => {
+    if (c.status === 'invalid') return `«${a}» — не ISIN. ISIN: 12 символов, 2 буквы в начале и контрольная цифра в конце.`;
+    if (c.status === 'bad') return mode === 'security' ? `Нет цены для бумаги «${a}». Проверьте ISIN.` : `Нет цены для «${a}». Проверьте символ монеты.`;
+    return null;
+  };
+
   const validate = (): string | null => {
     if (!accountId) return 'Выберите счёт';
     if (!date) return 'Укажите дату';
     if (date > today) return 'Дата не может быть в будущем';
     if (!asset) return 'Укажите актив';
     if (!amountN) return tab === 'exchange' ? 'Укажите сумму, которую отдали' : 'Укажите сумму больше нуля';
-    if (assetCheck.status === 'bad') return `Нет цены для «${asset}». Проверьте символ монеты.`;
+    const assetErr = checkError(asset, assetCheck);
+    if (assetErr) return assetErr;
     if (tab === 'exchange') {
-      if (!boughtAsset) return 'Укажите, какой актив получили';
+      if (!boughtAsset) return mode === 'security' ? 'Укажите, что купили: ISIN бумаги или валюту' : 'Укажите, какой актив получили';
       if (!boughtN) return 'Укажите сумму, которую получили';
       if (asset === boughtAsset) return 'Активы обмена должны отличаться';
-      if (boughtCheck.status === 'bad') return `Нет цены для «${boughtAsset}». Проверьте символ монеты.`;
+      const boughtErr = checkError(boughtAsset, boughtCheck);
+      if (boughtErr) return boughtErr;
     }
     if (tab === 'transfer' && (!toId || toId === accountId)) return 'Выберите разные счета';
     if (feeOn) {
       if (!feeN) return 'Укажите сумму комиссии или уберите её';
       if (!feeAsset) return 'Укажите актив комиссии';
-      if (feeCheck.status === 'bad') return `Нет цены для «${feeAsset}». Проверьте символ монеты.`;
+      const feeErr = checkError(feeAsset, feeCheck);
+      if (feeErr) return feeErr;
     }
+    if (allowCost && costOn && !costN) return 'Укажите цену покупки или уберите её';
     return null;
   };
 
@@ -296,11 +369,13 @@ export function OperationDialog() {
     }
     const base = { date, amount: amountN!, currency: asset, ...(note.trim() ? { note: note.trim() } : {}) };
     const feePart = feeOn && feeN ? { fee_amount: feeN, fee_currency: feeAsset } : {};
+    const costPart = allowCost && costOn && costN ? { cost_amount: costN, cost_currency: costCurrency } : {};
     let body: NewOperation;
     if (tab === 'transfer') body = { type: 'transfer', from_account: accountId, to_account: toId, ...base };
     else if (tab === 'exchange')
       body = { type: 'exchange', account_id: accountId, bought_amount: boughtN!, bought_currency: boughtAsset, ...base, ...feePart };
     else if (tab === 'withdrawal') body = { type: 'withdrawal', account_id: accountId, ...base, ...feePart };
+    else if (tab === 'deposit') body = { type: 'deposit', account_id: accountId, ...base, ...costPart };
     else body = { type: tab, account_id: accountId, ...base };
 
     setBusy(true);
@@ -325,9 +400,10 @@ export function OperationDialog() {
   const allTabs: { value: Tab; label: ReactNode }[] = [
     { value: 'deposit', label: <><ArrowDownLeft className="h-3.5 w-3.5" />Пополнение</> },
     { value: 'withdrawal', label: <><ArrowUpRight className="h-3.5 w-3.5" />Вывод</> },
-    { value: 'exchange', label: <><RefreshCw className="h-3.5 w-3.5" />{isCrypto ? 'Покупка/продажа' : 'Обмен'}</> },
+    { value: 'exchange', label: <><RefreshCw className="h-3.5 w-3.5" />{isCrypto || isBrokerage ? 'Покупка/продажа' : 'Обмен'}</> },
     ...(showIncome ? [{ value: 'income' as Tab, label: <><Coins className="h-3.5 w-3.5" />Доход</> }] : []),
     { value: 'tax_refund', label: <><Landmark className="h-3.5 w-3.5" />Возврат налога</> },
+    { value: 'expense', label: <><Receipt className="h-3.5 w-3.5" />Расход</> },
     { value: 'transfer', label: <><ArrowLeftRight className="h-3.5 w-3.5" />Перевод</> },
   ];
   // A transfer stays a transfer; a simple operation cannot become one.
@@ -341,7 +417,7 @@ export function OperationDialog() {
   );
 
   return (
-    <Dialog open={addOperation.open} onClose={closeAddOperation} title={editing ? 'Изменить операцию' : 'Новая операция'} width={showIncome ? 'w-[760px]' : 'w-[640px]'}>
+    <Dialog open={addOperation.open} onClose={closeAddOperation} title={editing ? 'Изменить операцию' : 'Новая операция'} width={showIncome ? 'w-[860px]' : 'w-[760px]'}>
       <form onSubmit={submit} className="space-y-5" noValidate>
         <Segmented<Tab>
           ariaLabel="Тип операции"
@@ -376,7 +452,7 @@ export function OperationDialog() {
                   label="Счёт"
                   value={accountId}
                   onChange={setAccountId}
-                  accounts={tab === 'income' ? cryptoAccounts : list}
+                  accounts={tab === 'income' ? incomeAccounts : list}
                 />
                 {dateField}
               </div>
@@ -388,7 +464,7 @@ export function OperationDialog() {
               <div className="rounded-xl border border-line bg-surface-2/40 p-4">
                 <AmountField
                   id="op-sold"
-                  label={isCrypto ? 'Отдал' : 'Продал'}
+                  label={isCrypto || isBrokerage ? 'Отдал' : 'Продал'}
                   value={amount}
                   onChange={setAmount}
                   asset={asset}
@@ -396,7 +472,7 @@ export function OperationDialog() {
                     if (!allowCrypto && a === boughtAsset) setBoughtAsset(asset);
                     setAsset(a);
                   }}
-                  allowCrypto={allowCrypto}
+                  mode={mode}
                   invalid={touched && !amountN}
                   check={allowCrypto ? assetCheck : undefined}
                 />
@@ -408,7 +484,7 @@ export function OperationDialog() {
                 </div>
                 <AmountField
                   id="op-bought"
-                  label={isCrypto ? 'Получил' : 'Купил'}
+                  label={isCrypto || isBrokerage ? 'Получил' : 'Купил'}
                   value={bought}
                   onChange={setBought}
                   asset={boughtAsset}
@@ -416,12 +492,12 @@ export function OperationDialog() {
                     if (!allowCrypto && a === asset) setAsset(boughtAsset);
                     setBoughtAsset(a);
                   }}
-                  allowCrypto={allowCrypto}
+                  mode={mode}
                   invalid={touched && !boughtN}
                   check={allowCrypto ? boughtCheck : undefined}
                 />
                 <div className="mt-3 flex h-5 items-center justify-between text-xs">
-                  <span className="text-subtle">{isCrypto ? 'Цена сделки' : 'Курс обмена'}</span>
+                  <span className="text-subtle">{isCrypto || isBrokerage ? 'Цена сделки' : 'Курс обмена'}</span>
                   <span className="num font-medium text-muted">{rate ?? '—'}</span>
                 </div>
               </div>
@@ -437,27 +513,82 @@ export function OperationDialog() {
                         ? 'Получено'
                         : tab === 'tax_refund'
                           ? 'Сумма возврата'
-                          : 'Сумма перевода'
+                          : tab === 'expense'
+                            ? 'Сумма расхода'
+                            : 'Сумма перевода'
                 }
                 value={amount}
                 onChange={setAmount}
                 asset={asset}
                 onAsset={setAsset}
-                allowCrypto={allowCrypto}
+                mode={mode}
                 invalid={touched && !amountN}
                 check={allowCrypto ? assetCheck : undefined}
               />
             )}
 
             {tab === 'income' && (
-              <p className="-mt-2 text-xs text-subtle">Стейкинг, Earn, airdrop. Доход — это прибыль, а не пополнение: он не входит в чистый поток.</p>
+              <p className="-mt-2 text-xs text-subtle">
+                {isBrokerage ? 'Купоны, дивиденды.' : 'Стейкинг, Earn, airdrop.'} Доход — это прибыль, а не пополнение: он не входит в чистый поток.
+              </p>
+            )}
+            {tab === 'expense' && (
+              <p className="-mt-2 text-xs text-subtle">
+                Комиссия вне сделки, проценты по марже, налог. Расход — это убыток, а не вывод: он не входит в чистый поток.
+              </p>
+            )}
+            {tab === 'exchange' && isBrokerage && (
+              <p className="-mt-2 text-xs text-subtle">Покупка облигации: сумма в рублях вместе с НКД. Погашение — продажа бумаг за рубли.</p>
             )}
             {tab === 'tax_refund' && (
               <p className="-mt-2 text-xs text-subtle">Налоговый вычет, возврат НДФЛ. Это прибыль, а не пополнение: возврат не входит в чистый поток.</p>
             )}
-            {tab === 'transfer' && !allowCrypto && list.some((a) => a.kind === 'crypto') && (
-              <p className="-mt-2 text-xs text-subtle">Если в переводе участвует счёт с наличными — только RUB, USD или EUR.</p>
+            {tab === 'transfer' && !allowCrypto && list.some((a) => a.kind === 'crypto' || a.kind === 'brokerage') && (
+              <p className="-mt-2 text-xs text-subtle">
+                Монеты — только между криптосчетами, бумаги — только между брокерскими. Иначе — RUB, USD или EUR.
+              </p>
             )}
+
+            {allowCost &&
+              (costOn ? (
+                <div className="animate-fade-in rounded-xl border border-line p-4">
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[13px] font-medium text-muted">Цена покупки</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCostOn(false);
+                        setCost('');
+                      }}
+                      className="focus-ring -mr-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-subtle hover:bg-surface-2 hover:text-fg"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      Убрать
+                    </button>
+                  </div>
+                  <AmountField
+                    id="op-cost"
+                    label=""
+                    value={cost}
+                    onChange={setCost}
+                    asset={costCurrency}
+                    onAsset={(a) => isFiat(a) && setCostCurrency(a)}
+                    mode="fiat"
+                    invalid={touched && !costN}
+                  />
+                  <p className="mt-2 text-xs text-subtle">Сколько заплатили за всё количество, если актив куплен в другом месте.</p>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCostOn(true)}
+                  className="focus-ring -mt-1 inline-flex items-center gap-1.5 rounded-md text-[13px] font-medium text-accent hover:underline"
+                  title="Без цены покупки она считается по рыночной цене на дату пополнения"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Указать цену покупки
+                </button>
+              ))}
 
             {allowFee &&
               (feeOn ? (
@@ -483,7 +614,7 @@ export function OperationDialog() {
                     onChange={setFee}
                     asset={feeAsset}
                     onAsset={setFeeAsset}
-                    allowCrypto
+                    mode={mode}
                     invalid={touched && !feeN}
                     check={feeCheck}
                   />
@@ -493,7 +624,9 @@ export function OperationDialog() {
                   type="button"
                   onClick={() => {
                     setFeeOn(true);
-                    setFeeAsset(tab === 'exchange' ? boughtAsset || asset : asset);
+                    // Broker fees are in money; crypto fees are often in the bought coin.
+                    if (isBrokerage) setFeeAsset([asset, boughtAsset].find(isFiat) ?? FIAT_DEFAULT);
+                    else setFeeAsset(tab === 'exchange' ? boughtAsset || asset : asset);
                   }}
                   className={cn('focus-ring -mt-1 inline-flex items-center gap-1.5 rounded-md text-[13px] font-medium text-accent hover:underline')}
                 >
@@ -510,7 +643,17 @@ export function OperationDialog() {
                 id="op-note"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder={tab === 'income' ? 'Например, стейкинг ETH' : tab === 'tax_refund' ? 'Например, вычет за ИИС' : 'Например, зарплата'}
+                placeholder={
+                  tab === 'income'
+                    ? isBrokerage
+                      ? 'Например, купон'
+                      : 'Например, стейкинг ETH'
+                    : tab === 'tax_refund'
+                      ? 'Например, вычет за ИИС'
+                      : tab === 'expense'
+                        ? 'Например, проценты по марже'
+                        : 'Например, зарплата'
+                }
                 maxLength={200}
               />
             </div>

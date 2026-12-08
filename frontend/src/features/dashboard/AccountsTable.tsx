@@ -51,7 +51,8 @@ function ReturnCell({ r, cur, selected, last }: { r: ReturnData | undefined; cur
 
 export function AccountsTable({ summary, returns, loading, currency, slots, dark, live }: Props) {
   const palette = seriesColors(dark);
-  const total = summary ? toNumber(summary.total) : 0;
+  // Shares are of positive values: an account in debt (margin) has no share.
+  const total = summary ? summary.accounts.reduce((sum, a) => sum + Math.max(0, toNumber(a.value)), 0) : 0;
   const retById = new Map((returns?.accounts ?? []).map((r) => [r.id, r]));
 
   return (
@@ -113,7 +114,8 @@ export function AccountsTable({ summary, returns, loading, currency, slots, dark
               ))
             : summary.accounts.map((a) => {
                 const r = retById.get(a.id);
-                const share = total > 0 ? toNumber(a.value) / total : 0;
+                const negative = toNumber(a.value) < 0;
+                const share = total > 0 && !negative ? toNumber(a.value) / total : 0;
                 const slot = slots[a.id];
                 const color = slot !== undefined && slot >= 0 ? palette[slot] : undefined;
                 return (
@@ -150,10 +152,10 @@ export function AccountsTable({ summary, returns, loading, currency, slots, dark
                             style={{ width: `${Math.max(0, Math.min(100, share * 100))}%`, backgroundColor: color ?? palette[0] }}
                           />
                         </div>
-                        <span className="num w-12 text-right text-xs text-muted">{percent(String(share), { signed: false })}</span>
+                        <span className="num w-12 text-right text-xs text-muted">{negative ? '—' : percent(String(share), { signed: false })}</span>
                       </div>
                     </td>
-                    <td className="num whitespace-nowrap px-4 py-3 text-right font-medium">{money(a.value, currency)}</td>
+                    <td className={cn('num whitespace-nowrap px-4 py-3 text-right font-medium', negative && 'text-down')}>{money(a.value, currency)}</td>
                     {CURRENCIES.map((c, i) => (
                       <ReturnCell key={c} r={r?.by_currency?.[c]} cur={c} selected={c === currency} last={i === 2} />
                     ))}

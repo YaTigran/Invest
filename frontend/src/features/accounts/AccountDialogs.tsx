@@ -16,7 +16,7 @@ const KINDS: { kind: Kind; enabled: boolean }[] = [
   { kind: 'cash', enabled: true },
   { kind: 'crypto', enabled: true },
   { kind: 'deposit', enabled: false },
-  { kind: 'brokerage', enabled: false },
+  { kind: 'brokerage', enabled: true },
 ];
 
 export function CreateAccountDialog() {

@@ -1,10 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 import { api } from '../../api/client';
-import { CURRENCIES, isFiat, type Asset, type Currency } from '../../api/types';
+import { CURRENCIES, isFiat, isSecurity, type Asset, type Currency } from '../../api/types';
 import { Segmented } from '../../components/ui/Segmented';
 import { cn } from '../../components/ui/cn';
 import { CURRENCY_NAME } from '../../lib/format';
+import { useSecurities } from '../../lib/securities';
+
+/**
+ * Which assets an amount field takes:
+ *   fiat:     RUB / USD / EUR only (pills);
+ *   crypto:   fiat and crypto symbols (crypto account);
+ *   security: fiat and securities by ISIN (brokerage account).
+ */
+export type AssetMode = 'fiat' | 'crypto' | 'security';
+
+/** Is the asset allowed in the mode? A partly typed ISIN is not allowed. */
+export function assetAllowed(mode: AssetMode, a: Asset): boolean {
+  if (isFiat(a)) return true;
+  if (mode === 'fiat') return false;
+  return mode === 'security' ? isSecurity(a) : !isSecurity(a);
+}
 
 export const COMMON_CRYPTO = ['BTC', 'ETH', 'USDT', 'USDC', 'SOL', 'TON', 'BNB', 'XRP', 'DOGE', 'TRX'];
 const CRYPTO_NAME: Record<string, string> = {
@@ -30,30 +46,44 @@ export type CheckState =
   | { status: 'idle' }
   | { status: 'fiat' }
   | { status: 'checking' }
-  | { status: 'ok'; priceUsd: string | null }
+  /** Crypto: price in USD. Security: name and price in RUB for 1 piece. */
+  | { status: 'ok'; priceUsd: string | null; priceRub?: string | null; name?: string | null }
   | { status: 'bad' }
+  /** Security mode: the text is not a valid ISIN (no request is made). */
+  | { status: 'invalid' }
   | { status: 'error'; message: string };
 
-const cache = new Map<string, { ok: boolean; priceUsd: string | null; at: number }>();
+type Hit = { ok: boolean; priceUsd: string | null; priceRub?: string | null; name?: string | null; at: number };
+const cache = new Map<string, Hit>();
 
-/** Validate a crypto symbol with /api/prices/check. Fiat needs no check. */
-export function useAssetCheck(asset: Asset, enabled: boolean): CheckState {
+function fromHit(h: Hit): CheckState {
+  return h.ok ? { status: 'ok', priceUsd: h.priceUsd, priceRub: h.priceRub, name: h.name } : { status: 'bad' };
+}
+
+/**
+ * Validate an asset: a crypto symbol with /api/prices/check, a security (ISIN)
+ * with /api/securities/check. Fiat needs no check.
+ */
+export function useAssetCheck(asset: Asset, enabled: boolean, mode: AssetMode = 'crypto'): CheckState {
   const [state, setState] = useState<CheckState>({ status: 'idle' });
   useEffect(() => {
-    if (!enabled || !asset) return setState({ status: 'idle' });
+    if (!enabled || !asset || mode === 'fiat') return setState({ status: 'idle' });
     if (isFiat(asset)) return setState({ status: 'fiat' });
-    const hit = cache.get(asset);
-    if (hit && Date.now() - hit.at < 60_000) {
-      return setState(hit.ok ? { status: 'ok', priceUsd: hit.priceUsd } : { status: 'bad' });
-    }
+    const security = isSecurity(asset);
+    if (mode === 'security' && !security) return setState({ status: 'invalid' });
+    const key = `${security ? 's' : 'c'}:${asset}`;
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < 60_000) return setState(fromHit(hit));
     setState({ status: 'checking' });
     const ctrl = new AbortController();
     const t = window.setTimeout(() => {
-      api
-        .checkAsset(asset, ctrl.signal)
-        .then((r) => {
-          cache.set(asset, { ok: r.ok, priceUsd: r.price_usd, at: Date.now() });
-          setState(r.ok ? { status: 'ok', priceUsd: r.price_usd } : { status: 'bad' });
+      const request: Promise<Hit> = security
+        ? api.checkSecurity(asset, ctrl.signal).then((r) => ({ ok: r.ok, priceUsd: null, priceRub: r.price, name: r.name, at: Date.now() }))
+        : api.checkAsset(asset, ctrl.signal).then((r) => ({ ok: r.ok, priceUsd: r.price_usd, at: Date.now() }));
+      request
+        .then((h) => {
+          cache.set(key, h);
+          setState(fromHit(h));
         })
         .catch((e: Error) => {
           if (e.name === 'AbortError') return;
@@ -64,7 +94,7 @@ export function useAssetCheck(asset: Asset, enabled: boolean): CheckState {
       window.clearTimeout(t);
       ctrl.abort();
     };
-  }, [asset, enabled]);
+  }, [asset, enabled, mode]);
   return state;
 }
 
@@ -74,13 +104,13 @@ interface Props {
   id?: string;
   value: Asset;
   onChange: (a: Asset) => void;
-  /** false: fiat only (RUB/USD/EUR pills). true: combobox with crypto. */
-  allowCrypto: boolean;
+  /** fiat: RUB/USD/EUR pills. crypto / security: combobox. */
+  mode: AssetMode;
   invalid?: boolean;
 }
 
-export function AssetPicker({ id, value, onChange, allowCrypto, invalid }: Props) {
-  if (!allowCrypto) {
+export function AssetPicker({ id, value, onChange, mode, invalid }: Props) {
+  if (mode === 'fiat') {
     return (
       <Segmented<Currency>
         ariaLabel="Валюта"
@@ -90,27 +120,43 @@ export function AssetPicker({ id, value, onChange, allowCrypto, invalid }: Props
       />
     );
   }
-  return <AssetCombobox id={id} value={value} onChange={onChange} invalid={invalid} />;
+  return <AssetCombobox id={id} value={value} onChange={onChange} invalid={invalid} security={mode === 'security'} />;
 }
 
-function AssetCombobox({ id, value, onChange, invalid }: { id?: string; value: Asset; onChange: (a: Asset) => void; invalid?: boolean }) {
+type Option = { asset: string; name: string; group: string };
+
+function AssetCombobox({
+  id,
+  value,
+  onChange,
+  invalid,
+  security,
+}: {
+  id?: string;
+  value: Asset;
+  onChange: (a: Asset) => void;
+  invalid?: boolean;
+  security: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
+  const known = useSecurities();
 
   const options = useMemo(() => {
-    const all: { asset: string; name: string; group: string }[] = [
-      ...COMMON_CRYPTO.map((a) => ({ asset: a, name: CRYPTO_NAME[a] ?? '', group: 'Криптовалюта' })),
-      ...CURRENCIES.map((c) => ({ asset: c, name: CURRENCY_NAME[c], group: 'Фиат' })),
-    ];
+    const fiat = CURRENCIES.map((c) => ({ asset: c, name: CURRENCY_NAME[c], group: 'Фиат' }));
+    const all: Option[] = security
+      ? [...[...known.values()].map((s) => ({ asset: s.isin, name: s.name, group: 'Ценные бумаги' })), ...fiat]
+      : [...COMMON_CRYPTO.map((a) => ({ asset: a, name: CRYPTO_NAME[a] ?? '', group: 'Криптовалюта' })), ...fiat];
     const q = value.trim();
     // Show the full list while the value is one of the options (user just opened it).
     if (!q || all.some((o) => o.asset === q)) return all;
     const f = all.filter((o) => o.asset.startsWith(q) || o.name.toUpperCase().includes(q));
-    if (!f.some((o) => o.asset === q)) f.push({ asset: q, name: 'Другая монета', group: 'Свой символ' });
+    if (!f.some((o) => o.asset === q))
+      f.push(security ? { asset: q, name: 'Другая бумага', group: 'ISIN' } : { asset: q, name: 'Другая монета', group: 'Свой символ' });
     return f;
-  }, [value]);
+  }, [value, security, known]);
 
   useEffect(() => {
     if (!open) return;
@@ -136,7 +182,7 @@ function AssetCombobox({ id, value, onChange, invalid }: { id?: string; value: A
   };
 
   return (
-    <div ref={box} className="relative w-[132px] shrink-0">
+    <div ref={box} className={cn('relative shrink-0', security ? 'w-[176px]' : 'w-[132px]')}>
       <input
         id={id}
         role="combobox"
@@ -145,7 +191,7 @@ function AssetCombobox({ id, value, onChange, invalid }: { id?: string; value: A
         autoComplete="off"
         spellCheck={false}
         value={value}
-        placeholder="BTC"
+        placeholder={security ? 'ISIN' : 'BTC'}
         onFocus={(e) => {
           e.target.select();
           setOpen(true);
@@ -184,7 +230,10 @@ function AssetCombobox({ id, value, onChange, invalid }: { id?: string; value: A
         <ul
           ref={list}
           role="listbox"
-          className="absolute right-0 top-10 z-50 max-h-64 w-[220px] animate-pop-in overflow-auto rounded-xl border border-line bg-surface p-1 shadow-pop"
+          className={cn(
+            'absolute right-0 top-10 z-50 max-h-64 animate-pop-in overflow-auto rounded-xl border border-line bg-surface p-1 shadow-pop',
+            security ? 'w-[340px]' : 'w-[220px]',
+          )}
         >
           {options.map((o, i) => (
             <li key={o.asset}>
@@ -204,7 +253,7 @@ function AssetCombobox({ id, value, onChange, invalid }: { id?: string; value: A
                   i === active ? 'bg-surface-2' : '',
                 )}
               >
-                <span className="w-12 font-semibold">{o.asset}</span>
+                <span className={cn('font-semibold', security ? 'num w-[104px] shrink-0 text-xs' : 'w-12')}>{o.asset}</span>
                 <span className="flex-1 truncate text-muted">{o.name}</span>
                 {o.asset === value && <Check className="h-4 w-4 text-accent" strokeWidth={2.5} />}
               </button>

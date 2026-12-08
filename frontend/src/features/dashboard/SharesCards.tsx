@@ -1,9 +1,9 @@
-import { isFiat, type Currency, type Summary } from '../../api/types';
+import type { Currency, Summary } from '../../api/types';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { cn } from '../../components/ui/cn';
 import { slotColor } from '../../lib/colors';
-import { CURRENCY_NAME, money, percent, toNumber } from '../../lib/format';
-import { COIN_NAME } from './PositionsCard';
+import { money, percent, toNumber } from '../../lib/format';
+import { assetTitles } from './PositionsCard';
 
 /** Parts past this count fold into «Другие» (dataviz: <= 6 parts in a segmented bar). */
 const MAX_PARTS = 6;
@@ -16,7 +16,12 @@ export interface Part {
   color: string;
 }
 
-/** Sort by value, drop empty parts, fold the tail into «Другие». */
+/** Negative parts (margin debt): they are not shares, the card lists them below. */
+function negatives(parts: Part[]): Part[] {
+  return parts.filter((p) => p.value < 0).sort((a, b) => a.value - b.value);
+}
+
+/** Sort by value, drop empty and negative parts, fold the tail into «Другие». */
 export function foldParts(parts: Part[], dark: boolean): Part[] {
   const sorted = parts.filter((p) => p.value > 0).sort((a, b) => b.value - a.value);
   if (sorted.length <= MAX_PARTS) return sorted;
@@ -45,39 +50,43 @@ interface Props {
 
 /** Two cards side by side: shares of accounts and shares of assets in the portfolio. */
 export function SharesCards({ summary, currency, accountSlots, assetSlots, dark, dim }: Props) {
-  const accounts = summary
-    ? foldParts(
-        summary.accounts.map((a) => ({ key: a.id, name: a.name, value: toNumber(a.value), color: slotColor(accountSlots[a.id], dark) })),
-        dark,
-      )
-    : undefined;
-  const assets = summary
-    ? foldParts(
-        summary.positions.map((p) => ({
-          key: p.currency,
-          name: p.currency,
-          hint: isFiat(p.currency) ? CURRENCY_NAME[p.currency as Currency] : COIN_NAME[p.currency] ?? 'Криптовалюта',
-          value: toNumber(p.value),
-          color: slotColor(assetSlots[p.currency], dark),
-        })),
-        dark,
-      )
-    : undefined;
+  const accountParts: Part[] | undefined = summary?.accounts.map((a) => ({
+    key: a.id,
+    name: a.name,
+    value: toNumber(a.value),
+    color: slotColor(accountSlots[a.id], dark),
+  }));
+  const assetParts: Part[] | undefined = summary?.positions.map((p) => {
+    const { title, sub } = assetTitles(p);
+    return { key: p.currency, name: title, hint: sub, value: toNumber(p.value), color: slotColor(assetSlots[p.currency], dark) };
+  });
 
   return (
     <div className={cn('grid grid-cols-2 gap-4 transition-opacity duration-200', dim && 'opacity-60')}>
-      <SharesCard title="Доли счетов" parts={accounts} currency={currency} />
-      <SharesCard title="Доли активов" parts={assets} currency={currency} />
+      <SharesCard
+        title="Доли счетов"
+        parts={accountParts && foldParts(accountParts, dark)}
+        debts={accountParts && negatives(accountParts)}
+        currency={currency}
+      />
+      <SharesCard
+        title="Доли активов"
+        parts={assetParts && foldParts(assetParts, dark)}
+        debts={assetParts && negatives(assetParts)}
+        currency={currency}
+      />
     </div>
   );
 }
 
-function SharesCard({ title, parts, currency }: { title: string; parts: Part[] | undefined; currency: Currency }) {
+function SharesCard({ title, parts, debts, currency }: { title: string; parts: Part[] | undefined; debts?: Part[]; currency: Currency }) {
   const total = parts?.reduce((s, p) => s + p.value, 0) ?? 0;
   return (
     <div className="card p-6 shadow-card">
       <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
-      <p className="mt-0.5 text-[13px] text-muted">Доля в стоимости портфеля, в {currency}</p>
+      <p className="mt-0.5 text-[13px] text-muted">
+        {debts && debts.length > 0 ? 'Доля в стоимости активов без учёта долга' : 'Доля в стоимости портфеля'}, в {currency}
+      </p>
       {!parts ? (
         <div className="mt-5 space-y-3">
           <Skeleton className="h-2 w-full" />
@@ -103,6 +112,24 @@ function SharesCard({ title, parts, currency }: { title: string; parts: Part[] |
             ))}
           </ul>
         </>
+      )}
+      {parts && debts && debts.length > 0 && (
+        <div className="mt-4 border-t border-line pt-3">
+          <p className="text-xs text-subtle">Долг брокеру (маржа) — не входит в доли:</p>
+          <ul className="mt-2 space-y-1.5">
+            {debts.map((p) => (
+              <li key={p.key} className="grid grid-cols-[10px_minmax(0,1fr)_auto_56px] items-center gap-x-3 text-[13px]">
+                <span aria-hidden />
+                <span className="truncate" title={p.hint}>
+                  <span className="font-medium">{p.name}</span>
+                  {p.hint && <span className="ml-1.5 text-xs text-subtle">{p.hint}</span>}
+                </span>
+                <span className="num text-down">{money(p.value, currency)}</span>
+                <span aria-hidden />
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </div>
   );

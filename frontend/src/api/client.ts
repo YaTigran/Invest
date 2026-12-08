@@ -4,6 +4,7 @@ import type {
   CbrLatest,
   Currency,
   HistoryPoint,
+  ImportResult,
   Kind,
   Meta,
   NewOperation,
@@ -11,6 +12,8 @@ import type {
   PriceCheck,
   Prices,
   Returns,
+  Security,
+  SecurityCheck,
   Summary,
 } from './types';
 
@@ -47,13 +50,15 @@ function detailToText(detail: unknown, status: number): string {
 }
 
 const httpTransport: Transport = async (method, path, body, signal) => {
+  // A file (Blob) goes as is (XML broker report); other bodies go as JSON.
+  const file = body instanceof Blob;
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method,
       signal,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      headers: file ? { 'Content-Type': 'application/xml' } : body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: file ? body : body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
@@ -119,6 +124,12 @@ export const api = {
   prices: (currency: Currency, signal?: AbortSignal) => call<Prices>('GET', `/prices${qs({ currency })}`, undefined, signal),
   checkAsset: (asset: string, signal?: AbortSignal) =>
     call<PriceCheck>('GET', `/prices/check${qs({ asset })}`, undefined, signal),
+
+  securities: (signal?: AbortSignal) => call<Security[]>('GET', '/securities', undefined, signal),
+  checkSecurity: (isin: string, signal?: AbortSignal) =>
+    call<SecurityCheck>('GET', `/securities/check${qs({ isin })}`, undefined, signal),
+  /** Upload an Alfa-Investments broker report (XML file) into a brokerage account. */
+  importAlfa: (accountId: string, file: Blob) => call<ImportResult>('POST', `/import/alfa${qs({ account_id: accountId })}`, file),
 
   cbrLatest: (signal?: AbortSignal) => call<CbrLatest>('GET', '/rates/cbr/latest', undefined, signal),
   cbrHistory: (codes: string[], start: string, end: string, signal?: AbortSignal) =>

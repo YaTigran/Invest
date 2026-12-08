@@ -2,11 +2,12 @@
 
 Each acquisition makes a lot: quantity, acquisition date and cost. Rules for the cost
 (each value converted at the rate of the deal date):
-- deposit from outside the portfolio: market rate (CBR; crypto: price × CBR USD);
+- deposit from outside the portfolio: market rate (CBR; crypto: price × CBR USD;
+  securities: market price); if the deposit has `cost` (bought elsewhere), that cost;
 - exchange / buy: the market value of what was given, plus the fee;
 - income (staking, Earn) and tax refund: market price on the date.
 
-Sell, withdrawal and fee take quantity from the oldest lots first (FIFO).
+Sell, withdrawal, fee and expense take quantity from the oldest lots first (FIFO).
 A transfer between sub-accounts of the portfolio moves the taken lots with their
 dates and costs; in the target account they take their place by acquisition date.
 
@@ -25,7 +26,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Iterable
 
-from invest.accounts import Deposit, Exchange, Income, Operation, TaxRefund, Withdrawal
+from invest.accounts import Deposit, Exchange, Expense, Income, Operation, TaxRefund, Withdrawal
 from invest.fx import RateProvider, convert
 from invest.money import Asset, Currency, Money
 
@@ -125,7 +126,8 @@ class CostBasis:
                 for lot in carried:
                     pos.add(lot)
             else:
-                pos.add(Lot(op.date, op.amount.amount, self._market(op.amount, op.date)))
+                cost = self._market(op.cost if op.cost is not None else op.amount, op.date)
+                pos.add(Lot(op.date, op.amount.amount, cost))
         elif isinstance(op, Withdrawal):
             taken = self._take(account_id, op.amount)
             if op.destination is not None:
@@ -146,6 +148,8 @@ class CostBasis:
                     self._take(account_id, op.fee)
             if bought.amount > 0:
                 self.positions[(account_id, bought.currency)].add(Lot(op.date, bought.amount, paid))
+        elif isinstance(op, Expense):
+            self._take(account_id, op.amount)
         elif isinstance(op, (Income, TaxRefund)):
             self.positions[(account_id, op.amount.currency)].add(
                 Lot(op.date, op.amount.amount, self._market(op.amount, op.date))

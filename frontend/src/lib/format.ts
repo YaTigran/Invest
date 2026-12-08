@@ -1,4 +1,4 @@
-import { isFiat, type Asset, type Currency, type Kind, type OperationType } from '../api/types';
+import { isFiat, isSecurity, type Asset, type Currency, type Kind, type OperationType } from '../api/types';
 
 // Intl.NumberFormat.format accepts decimal strings in modern browsers
 // (Intl.NumberFormat v3) and keeps full precision. Older engines convert
@@ -57,6 +57,8 @@ export function moneyParts(amount: string, currency: Currency): { main: string; 
 /**
  * Quantity of any asset. Fiat: money format ("1 234,50 ₽").
  * Crypto: up to 8 fraction digits, no trailing zeros, symbol after ("0,0153 BTC").
+ * Security: pieces ("12 шт."); quantities are integers, so no fraction digits show.
+ * The caller shows the security name (see `assetName`).
  */
 export function assetAmount(v: string | number, asset: Asset, opts?: { signed?: boolean }): string {
   if (isFiat(asset)) return money(v, asset, opts);
@@ -66,12 +68,18 @@ export function assetAmount(v: string | number, asset: Asset, opts?: { signed?: 
     maximumFractionDigits: 8,
     signDisplay: signed ? 'exceptZero' : 'auto',
   })(v);
-  return `${n}\u00a0${asset}`;
+  return `${n}\u00a0${assetSymbol(asset)}`;
 }
 
-/** Symbol for fiat (₽ $ €) or the ticker for crypto. */
+/** Symbol for fiat (₽ $ €), "шт." for a security, the ticker for crypto. */
 export function assetSymbol(asset: Asset): string {
-  return isFiat(asset) ? CURRENCY_SYMBOL[asset] : asset;
+  if (isFiat(asset)) return CURRENCY_SYMBOL[asset];
+  return isSecurity(asset) ? 'шт.' : asset;
+}
+
+/** Display name of an asset: the security name if known, else the code (ISIN, ticker). */
+export function assetName(asset: Asset, name?: string | null): string {
+  return name || asset;
 }
 
 /** Price with adaptive precision: "97 120,55 $", "0,1234 $", "0,00001234 $". */
@@ -145,7 +153,7 @@ export const KIND_HINT: Record<Kind, string> = {
   cash: 'Рубли, доллары и евро на руках или на карте',
   crypto: 'Биржи и кошельки: BTC, ETH, USDT и другие',
   deposit: 'Банковские вклады с процентами',
-  brokerage: 'Акции, облигации, фонды',
+  brokerage: 'Облигации, акции, фонды по ISIN; отчёт брокера',
 };
 
 export const OP_LABEL: Record<OperationType | 'transfer' | 'buy' | 'sell', string> = {
@@ -154,6 +162,7 @@ export const OP_LABEL: Record<OperationType | 'transfer' | 'buy' | 'sell', strin
   exchange: 'Обмен',
   income: 'Доход',
   tax_refund: 'Возврат налога',
+  expense: 'Расход',
   transfer: 'Перевод',
   buy: 'Покупка',
   sell: 'Продажа',
