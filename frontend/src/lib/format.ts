@@ -153,6 +153,7 @@ export const OP_LABEL: Record<OperationType | 'transfer' | 'buy' | 'sell', strin
   withdrawal: 'Вывод',
   exchange: 'Обмен',
   income: 'Доход',
+  tax_refund: 'Возврат налога',
   transfer: 'Перевод',
   buy: 'Покупка',
   sell: 'Продажа',

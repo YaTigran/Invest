@@ -4,7 +4,7 @@ Each acquisition makes a lot: quantity, acquisition date and cost. Rules for the
 (each value converted at the rate of the deal date):
 - deposit from outside the portfolio: market rate (CBR; crypto: price × CBR USD);
 - exchange / buy: the market value of what was given, plus the fee;
-- income (staking, Earn): market price on the date.
+- income (staking, Earn) and tax refund: market price on the date.
 
 Sell, withdrawal and fee take quantity from the oldest lots first (FIFO).
 A transfer between sub-accounts of the portfolio moves the taken lots with their
@@ -25,7 +25,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Iterable
 
-from invest.accounts import Deposit, Exchange, Income, Operation, Withdrawal
+from invest.accounts import Deposit, Exchange, Income, Operation, TaxRefund, Withdrawal
 from invest.fx import RateProvider, convert
 from invest.money import Asset, Currency, Money
 
@@ -146,7 +146,7 @@ class CostBasis:
                     self._take(account_id, op.fee)
             if bought.amount > 0:
                 self.positions[(account_id, bought.currency)].add(Lot(op.date, bought.amount, paid))
-        elif isinstance(op, Income):
+        elif isinstance(op, (Income, TaxRefund)):
             self.positions[(account_id, op.amount.currency)].add(
                 Lot(op.date, op.amount.amount, self._market(op.amount, op.date))
             )

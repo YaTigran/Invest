@@ -1,7 +1,7 @@
 from invest.accounts.base import CashFlow, SubAccount, SubAccountKind
 from invest.accounts.cash import CashAccount
 from invest.accounts.crypto import CryptoAccount
-from invest.accounts.ledger import Deposit, Exchange, Income, LedgerAccount, Operation, Withdrawal
+from invest.accounts.ledger import Deposit, Exchange, Income, LedgerAccount, Operation, TaxRefund, Withdrawal
 
 __all__ = [
     "CashAccount",
@@ -14,5 +14,6 @@ __all__ = [
     "Operation",
     "SubAccount",
     "SubAccountKind",
+    "TaxRefund",
     "Withdrawal",
 ]

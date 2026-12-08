@@ -221,6 +221,45 @@ def test_migration_from_v1_keeps_data_and_makes_backup(tmp_path):
     assert len(s2.list_operations()) == 2
 
 
+V2_SCHEMA = """
+CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE operations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL REFERENCES accounts(id),
+    type TEXT NOT NULL CHECK (type IN ('deposit', 'withdrawal', 'exchange', 'income')),
+    date TEXT NOT NULL, amount TEXT NOT NULL, currency TEXT NOT NULL,
+    bought_amount TEXT, bought_currency TEXT, fee_amount TEXT, fee_currency TEXT,
+    counterparty TEXT REFERENCES accounts(id), transfer_id INTEGER, note TEXT NOT NULL DEFAULT '');
+CREATE INDEX operations_account ON operations(account_id, date, id);
+PRAGMA user_version = 2;
+"""
+
+
+def test_migration_from_v2_keeps_fees_and_allows_tax_refund(tmp_path):
+    path = tmp_path / "invest.db"
+    c = sqlite3.connect(path)
+    c.executescript(V2_SCHEMA)
+    c.execute("INSERT INTO accounts (id, name, kind) VALUES ('crypto-1', 'Биржа', 'crypto')")
+    c.execute(
+        "INSERT INTO operations (account_id, type, date, amount, currency, note)"
+        " VALUES ('crypto-1', 'deposit', '2024-01-01', '100', 'USDT', '')"
+    )
+    c.execute(
+        "INSERT INTO operations (account_id, type, date, amount, currency, fee_amount, fee_currency, note)"
+        " VALUES ('crypto-1', 'withdrawal', '2024-01-02', '10', 'USDT', '1', 'USDT', 'fee')"
+    )
+    c.commit()
+    c.close()
+
+    s = Storage(path)
+    assert s._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert (tmp_path / "invest.db.bak-v2").exists()
+    w = next(o for o in s.list_operations() if o.type == "withdrawal")
+    assert w.fee_amount == D(1) and w.fee_currency == "USDT" and w.note == "fee"
+    s.add_tax_refund("crypto-1", D1, m(1000, "RUB"))
+    assert len(s.list_operations()) == 3
+
+
 # --- Binance provider ---------------------------------------------------------
 
 

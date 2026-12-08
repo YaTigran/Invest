@@ -274,3 +274,31 @@ def test_update_transfer_changes_both_sides(client):
     assert r.status_code == 422
     assert client.put("/api/operations/999", json={
         "type": "deposit", "account_id": a, "date": "2024-01-01", "amount": "1", "currency": "USD"}).status_code == 404
+
+
+def test_tax_refund_is_profit(client):
+    a = new_account(client)
+    op(client, type="deposit", account_id=a, date="2024-01-01", amount="100000", currency="RUB")
+    r = op(client, type="tax_refund", account_id=a, date="2024-01-11", amount="13000", currency="RUB", note="Вычет")
+    assert r.status_code == 201, r.text
+    (row,) = r.json()
+    assert row["type"] == "tax_refund" and row["counterparty"] is None
+
+    ret = client.get("/api/returns?currency=RUB&start=2024-01-01&end=2024-01-21").json()["portfolio"]
+    assert ret["net_flows"] == "100000.00"  # only the deposit
+    assert ret["profit"] == "13000.00"
+
+    # Edit: tax refund -> deposit and back.
+    put = client.put(f"/api/operations/{row['id']}", json={
+        "type": "deposit", "account_id": a, "date": "2024-01-11", "amount": "13000", "currency": "RUB"})
+    assert put.status_code == 200 and put.json()[0]["type"] == "deposit"
+    put = client.put(f"/api/operations/{row['id']}", json={
+        "type": "tax_refund", "account_id": a, "date": "2024-01-11", "amount": "13000", "currency": "RUB"})
+    assert put.status_code == 200 and put.json()[0]["type"] == "tax_refund"
+
+
+def test_tax_refund_rejects_crypto(client):
+    r = client.post("/api/accounts", json={"name": "Биржа", "kind": "crypto"})
+    ex = r.json()["id"]
+    r = op(client, type="tax_refund", account_id=ex, date="2024-01-01", amount="1", currency="BTC")
+    assert r.status_code == 422 and "Возврат налога" in r.json()["detail"]

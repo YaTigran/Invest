@@ -69,7 +69,19 @@ class Income:
     note: str = ""
 
 
-Operation = Deposit | Withdrawal | Exchange | Income
+@dataclass(frozen=True, slots=True)
+class TaxRefund:
+    """Tax refund (for example, a tax deduction). Fiat only, any account kind.
+
+    Not a flow: it is profit, the same as income.
+    """
+
+    date: date
+    amount: Money
+    note: str = ""
+
+
+Operation = Deposit | Withdrawal | Exchange | Income | TaxRefund
 
 
 class LedgerAccount(SubAccount):
@@ -109,6 +121,9 @@ class LedgerAccount(SubAccount):
     def income(self, on: date, amount: Money, note: str = ""):
         return self.add(Income(on, amount, note))
 
+    def tax_refund(self, on: date, amount: Money, note: str = ""):
+        return self.add(TaxRefund(on, amount, note))
+
     def balances(self, on: date) -> dict[Asset, Decimal]:
         """Balance by asset at the end of day `on`. Zero balances are not included."""
         result: dict[Asset, Decimal] = defaultdict(Decimal)
@@ -145,6 +160,8 @@ class LedgerAccount(SubAccount):
             raise ValueError(f"Exchange needs two different currencies: {op}")
         if isinstance(op, Income) and not self.allow_income:
             raise ValueError(f"Income is not allowed for {self.kind}: {op}")
+        if isinstance(op, TaxRefund) and not is_fiat(op.amount.currency):
+            raise ValueError(f"Tax refund must be in fiat: {op.amount.currency}")
         if getattr(op, "fee", None) is not None and not self.allow_fees:
             raise ValueError(f"Fees are not allowed for {self.kind}: {op}")
         if self.fiat_only:
@@ -166,7 +183,7 @@ def _amounts(op: Operation) -> list[Money]:
 
 def _deltas(op: Operation) -> list[Money]:
     """Balance changes of an operation. The fee goes out after the main part."""
-    if isinstance(op, (Deposit, Income)):
+    if isinstance(op, (Deposit, Income, TaxRefund)):
         return [op.amount]
     if isinstance(op, Withdrawal):
         result = [-op.amount]

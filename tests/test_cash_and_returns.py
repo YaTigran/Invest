@@ -207,3 +207,22 @@ def test_portfolio_duplicate_id():
     p = Portfolio("main", [CashAccount("x")])
     with pytest.raises(ValueError):
         p.add(CashAccount("x"))
+
+
+def test_tax_refund_is_profit_not_flow():
+    acc = CashAccount("cash").deposit(D0, m(100000, RUB))
+    acc.tax_refund(D1, m(13000, RUB), note="Вычет за ИИС")
+
+    assert acc.balances(D2) == {RUB: D(113000)}
+    assert acc.flows(D0, D2) == []  # not a deposit
+    res = calculate_return(acc, D0, D2, RUB, RATES)
+    assert res.net_flows == m(0, RUB)
+    assert res.profit == m(13000, RUB)
+
+
+def test_tax_refund_only_in_fiat():
+    from invest.accounts import CryptoAccount
+
+    with pytest.raises(ValueError, match="Tax refund must be in fiat"):
+        CryptoAccount("x").tax_refund(D0, m(1, "BTC"))
+    CryptoAccount("y").tax_refund(D0, m(1000, RUB))  # fiat on a crypto account is fine

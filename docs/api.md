@@ -21,6 +21,7 @@ Rules:
 | deposit / withdrawal | yes | yes |
 | exchange | yes | yes (this is buy/sell: sold → bought) |
 | income | no | yes (staking, Earn, airdrop) |
+| tax_refund | yes (fiat) | yes (fiat) |
 | fee on withdrawal / exchange | no | yes (optional) |
 | transfer | fiat; to cash account only fiat | any asset |
 
@@ -36,10 +37,10 @@ interface Account { id: string; name: string; kind: Kind }
 interface Operation {
   id: number;
   account_id: string;
-  type: "deposit" | "withdrawal" | "exchange" | "income";
+  type: "deposit" | "withdrawal" | "exchange" | "income" | "tax_refund";
   date: string;
-  amount: string;          // deposit/withdrawal/income: amount; exchange: sold amount
-  currency: Asset;         // deposit/withdrawal/income: asset; exchange: sold asset
+  amount: string;          // deposit/withdrawal/income/tax_refund: amount; exchange: sold amount
+  currency: Asset;         // deposit/withdrawal/income/tax_refund: asset; exchange: sold asset
   bought_amount: string | null;  // only exchange
   bought_currency: Asset | null; // only exchange
   fee_amount: string | null;     // optional fee (withdrawal, exchange)
@@ -54,7 +55,7 @@ interface Money { amount: string; currency: Asset }
 interface ReturnData {
   start_value: string;
   end_value: string;
-  net_flows: string;   // deposits minus withdrawals (income is not a flow, it is profit)
+  net_flows: string;   // deposits minus withdrawals (income and tax_refund are not flows, they are profit)
   profit: string;
   rate: string | null; // 0.05 = 5%; null if it cannot be calculated
 }
@@ -75,13 +76,15 @@ interface ReturnData {
   - `{ type: "withdrawal", account_id, date, amount, currency, fee_amount?, fee_currency?, note? }`
   - `{ type: "exchange",   account_id, date, amount, currency, bought_amount, bought_currency, fee_amount?, fee_currency?, note? }`
   - `{ type: "income",     account_id, date, amount, currency, note? }`
+  - `{ type: "tax_refund", account_id, date, amount, currency, note? }` — tax refund (tax deduction).
+    Fiat only, any account kind. It is profit, not a deposit.
   - `{ type: "transfer",   from_account, to_account, date, amount, currency, note? }`
   `currency` / `bought_currency` / `fee_currency` are assets. `fee_amount` and `fee_currency` go together.
   422 if a balance becomes negative, the asset is not allowed for the account kind,
   there is no price for a crypto symbol (unknown coin), or data is not valid.
 - `PUT /api/operations/{id}` → 200 `Operation[]`. Body: the same as for POST. Replaces the operation;
   its id stays, so the order of operations inside a day does not change.
-  - A simple operation (deposit / withdrawal / exchange / income) can change its type, account,
+  - A simple operation (deposit / withdrawal / exchange / income / tax_refund) can change its type, account,
     date, amounts and note, but cannot become a transfer.
   - A transfer is changed with a `transfer` body; `{id}` can be either side; both sides change.
   422 for the same reasons as POST (the whole history of the old and new accounts is checked);
@@ -111,7 +114,7 @@ interface ReturnData {
   Purchase price: FIFO by transactions. Each acquisition is a lot; its cost is converted at CBR on the deal date:
   - deposit from outside: CBR rate (crypto: Binance price × CBR USD) on the deposit date;
   - exchange / buy: what was given (sold amount at CBR on the deal date) + fee;
-  - income (staking): market price on the date.
+  - income (staking) and tax refund: market price on the date.
   Sell / withdrawal / fee take the oldest lots first. A transfer between own accounts moves
   the lots with their dates and costs. `avg_price` = cost of the remaining lots / their quantity.
 - `GET /api/returns?currency=RUB&start=YYYY-MM-DD&end=YYYY-MM-DD` →

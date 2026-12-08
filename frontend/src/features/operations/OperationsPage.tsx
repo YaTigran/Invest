@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
-import { ArrowDownLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Coins, Pencil, Plus, Receipt, RefreshCw, ShoppingCart, BadgeDollarSign, Trash2, type LucideIcon } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Coins, Landmark, Pencil, Plus, Receipt, RefreshCw, ShoppingCart, BadgeDollarSign, Trash2, type LucideIcon } from 'lucide-react';
 import { api } from '../../api/client';
 import type { Operation } from '../../api/types';
 import { EmptyState } from '../../components/EmptyState';
@@ -16,7 +16,7 @@ import { useApi } from '../../lib/useApi';
 import { accountName, buildRows, type Row } from './rows';
 import { exchangeKind, impliedRate } from './rate';
 
-type RowType = 'deposit' | 'withdrawal' | 'exchange' | 'buy' | 'sell' | 'income' | 'transfer';
+type RowType = 'deposit' | 'withdrawal' | 'exchange' | 'buy' | 'sell' | 'income' | 'tax_refund' | 'transfer';
 
 const VIOLET = 'text-[#9887ef] bg-[#9887ef]/10 ring-[#9887ef]/20';
 const TYPE_STYLE: Record<RowType, { icon: LucideIcon; cls: string }> = {
@@ -26,6 +26,7 @@ const TYPE_STYLE: Record<RowType, { icon: LucideIcon; cls: string }> = {
   buy: { icon: ShoppingCart, cls: VIOLET },
   sell: { icon: BadgeDollarSign, cls: VIOLET },
   income: { icon: Coins, cls: 'text-warn bg-warn/10 ring-warn/20' },
+  tax_refund: { icon: Landmark, cls: 'text-warn bg-warn/10 ring-warn/20' },
   transfer: { icon: ArrowLeftRight, cls: 'text-accent bg-accent/10 ring-accent/20' },
 };
 
@@ -115,7 +116,7 @@ export function OperationsPage({ filter, setFilter }: Props) {
           <EmptyState
             icon={Receipt}
             title={filter ? 'На этом счёте нет операций' : 'Операций пока нет'}
-            text="Добавьте пополнение, вывод, обмен, доход от стейкинга или перевод между счетами."
+            text="Добавьте пополнение, вывод, обмен, доход от стейкинга, возврат налога или перевод между счетами."
             action={
               <Button variant="primary" onClick={() => openAddOperation(filter || undefined)}>
                 <Plus className="h-4 w-4" />
@@ -215,7 +216,7 @@ function OperationRow({ row, onEdit, onDelete }: { row: Row; onEdit: () => void;
     const op = row.op;
     account = accountName(accounts, op.account_id);
     const amt = assetAmount(op.amount, op.currency);
-    if (op.type === 'deposit' || op.type === 'income') {
+    if (op.type === 'deposit' || op.type === 'income' || op.type === 'tax_refund') {
       type = op.type;
       sum = <span className="num font-medium text-up">+{amt}</span>;
     } else if (op.type === 'withdrawal') {

@@ -28,18 +28,19 @@ from invest.accounts import (
     Operation,
     SubAccount,
     SubAccountKind,
+    TaxRefund,
     Withdrawal,
 )
 from invest.money import Asset, Money, normalize_asset
 from invest.portfolio import Portfolio
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 OPERATIONS_TABLE = """
 CREATE TABLE operations (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id      TEXT NOT NULL REFERENCES accounts(id),
-    type            TEXT NOT NULL CHECK (type IN ('deposit', 'withdrawal', 'exchange', 'income')),
+    type            TEXT NOT NULL CHECK (type IN ('deposit', 'withdrawal', 'exchange', 'income', 'tax_refund')),
     date            TEXT NOT NULL,
     amount          TEXT NOT NULL,
     currency        TEXT NOT NULL,
@@ -142,19 +143,19 @@ class Storage:
             backup = Path(f"{self.path}.bak-v{version}")
             if not backup.exists():
                 c.execute("VACUUM INTO ?", (str(backup),))
-        if version < 2:
-            # v1 -> v2: income type and fee columns. SQLite cannot change a CHECK,
-            # so the table is created again and the rows are copied.
+        if version < 3:
+            # v1 -> v2: income type and fee columns. v2 -> v3: tax_refund type.
+            # SQLite cannot change a CHECK, so the table is created again and the rows are copied.
+            cols = "id, account_id, type, date, amount, currency, bought_amount, bought_currency, counterparty, transfer_id, note"
+            if version >= 2:
+                cols += ", fee_amount, fee_currency"
             c.execute("PRAGMA foreign_keys = OFF")
             c.executescript(
                 "BEGIN;"
-                "ALTER TABLE operations RENAME TO operations_v1;"
+                "ALTER TABLE operations RENAME TO operations_old;"
                 + OPERATIONS_TABLE
-                + "INSERT INTO operations (id, account_id, type, date, amount, currency, bought_amount,"
-                "  bought_currency, counterparty, transfer_id, note)"
-                " SELECT id, account_id, type, date, amount, currency, bought_amount,"
-                "  bought_currency, counterparty, transfer_id, note FROM operations_v1;"
-                "DROP TABLE operations_v1;"
+                + f"INSERT INTO operations ({cols}) SELECT {cols} FROM operations_old;"
+                "DROP TABLE operations_old;"
                 "DROP INDEX IF EXISTS operations_account;"
                 "CREATE INDEX operations_account ON operations(account_id, date, id);"
                 f"PRAGMA user_version = {SCHEMA_VERSION};"
@@ -256,6 +257,10 @@ class Storage:
     @_locked
     def add_income(self, account_id: str, on: date, amount: Money, note: str = "") -> list[OperationRow]:
         return self.add_operation(account_id, Income(on, amount, note))
+
+    @_locked
+    def add_tax_refund(self, account_id: str, on: date, amount: Money, note: str = "") -> list[OperationRow]:
+        return self.add_operation(account_id, TaxRefund(on, amount, note))
 
     @_locked
     def add_operation(self, account_id: str, op: Operation) -> list[OperationRow]:
@@ -404,8 +409,12 @@ class Storage:
             type_, main, bought, counterparty = "deposit", op.amount, None, op.source
         elif isinstance(op, Withdrawal):
             type_, main, bought, counterparty = "withdrawal", op.amount, None, op.destination
-        else:
+        elif isinstance(op, Income):
             type_, main, bought, counterparty = "income", op.amount, None, None
+        elif isinstance(op, TaxRefund):
+            type_, main, bought, counterparty = "tax_refund", op.amount, None, None
+        else:  # pragma: no cover
+            raise TypeError(f"Unknown operation {op!r}")
         fee = getattr(op, "fee", None)
         return (
             account_id,
@@ -473,6 +482,8 @@ def _to_domain(op: OperationRow) -> Operation:
         return Withdrawal(op.date, amount, op.counterparty, op.note, fee)
     if op.type == "income":
         return Income(op.date, amount, op.note)
+    if op.type == "tax_refund":
+        return TaxRefund(op.date, amount, op.note)
     return Exchange(op.date, amount, Money(op.bought_amount, op.bought_currency), op.note, fee)
 
 
@@ -493,6 +504,8 @@ def _humanize(e: ValueError, kind: SubAccountKind | None = None) -> str:
         return f"Для {where} доступны только RUB, USD и EUR"
     if text.startswith("Income is not allowed"):
         return f"Доход недоступен для {where}"
+    if text.startswith("Tax refund must be in fiat"):
+        return "Возврат налога можно записать только в RUB, USD или EUR"
     if text.startswith("Fees are not allowed"):
         return f"Комиссия недоступна для {where}"
     return text

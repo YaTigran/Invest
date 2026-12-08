@@ -51,7 +51,7 @@ function balances(accountId: string, on: string): Record<Asset, number> {
   for (const o of ops) {
     if (o.account_id !== accountId || o.date > on) continue;
     const a = parseFloat(o.amount);
-    if (o.type === 'deposit' || o.type === 'income') add(o.currency, a);
+    if (o.type === 'deposit' || o.type === 'income' || o.type === 'tax_refund') add(o.currency, a);
     else if (o.type === 'withdrawal') add(o.currency, -a);
     else {
       add(o.currency, -a);
@@ -107,7 +107,7 @@ function lots(on: string, cur: Currency): Map<string, Map<Asset, Lot>> {
       const moved = o.transfer_id !== null ? moving.get(o.transfer_id) : undefined;
       l.qty += a;
       l.cost += moved ?? a * unit(o.currency, o.date);
-    } else if (o.type === 'income') {
+    } else if (o.type === 'income' || o.type === 'tax_refund') {
       l.qty += a;
       l.cost += a * unit(o.currency, o.date);
     } else if (o.type === 'withdrawal') {
@@ -146,8 +146,8 @@ function dietz(ids: string[], start: string, end: string, cur: Currency, externa
   let flows = 0;
   let weighted = 0;
   for (const o of ops) {
-    // Exchange and income are not flows (income is profit).
-    if (!ids.includes(o.account_id) || o.date <= start || o.date > end || o.type === 'exchange' || o.type === 'income') continue;
+    // Exchange, income and tax refund are not flows (they are profit).
+    if (!ids.includes(o.account_id) || o.date <= start || o.date > end || o.type === 'exchange' || o.type === 'income' || o.type === 'tax_refund') continue;
     if (external && o.counterparty && ids.includes(o.counterparty)) continue;
     const f = toCur(parseFloat(o.amount), o.currency, cur, o.date) * (o.type === 'deposit' ? 1 : -1);
     flows += f;
@@ -241,6 +241,7 @@ function seed() {
   transfer(card, safe, d(12, 16), '2000.00', 'USD');
   add({ account_id: card, type: 'exchange', date: d(7, 20), amount: '200000.00', currency: 'RUB', bought_amount: '2050.00', bought_currency: 'EUR' });
   transfer(card, safe, d(7, 21), '2050.00', 'EUR');
+  add({ account_id: card, type: 'tax_refund', date: d(5, 15), amount: '52000.00', currency: 'RUB', note: 'Вычет за ИИС' });
   add({ account_id: card, type: 'withdrawal', date: d(4, 12), amount: '120000.00', currency: 'RUB', note: 'Отпуск' });
   add({ account_id: cash, type: 'withdrawal', date: d(2, 3), amount: '15000.00', currency: 'RUB' });
   // Crypto.
@@ -273,6 +274,7 @@ function checkRules(b: NewOperation) {
     return;
   }
   const a = acc(b.account_id);
+  if (b.type === 'tax_refund' && !isFiat(b.currency)) throw new ApiError(422, 'Возврат налога можно записать только в RUB, USD или EUR');
   if (a.kind === 'cash') {
     if (b.type === 'income') throw new ApiError(422, 'Доход можно записать только на криптосчёт');
     if (assets.some((x) => !isFiat(x))) throw new ApiError(422, 'На счёте с наличными допустимы только RUB, USD и EUR');

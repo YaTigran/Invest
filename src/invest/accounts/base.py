@@ -38,7 +38,7 @@ class SubAccount(ABC):
     - the value on date D is the value at the end of day D (after all operations of D);
     - external flows are deposits and withdrawals. They are not profit and
       the return calculation removes them. Income (interest, dividends,
-      coupons) and expenses (fees, taxes) are not flows: they change the value.
+      coupons, tax refunds) and expenses (fees, taxes) are not flows: they change the value.
     """
 
     kind: SubAccountKind

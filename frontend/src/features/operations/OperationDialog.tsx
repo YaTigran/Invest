@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { AlertCircle, ArrowDown, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Coins, Loader2, Plus, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Coins, Landmark, Loader2, Plus, RefreshCw, X } from 'lucide-react';
 import { api } from '../../api/client';
 import { isFiat, type Account, type Asset, type NewOperation } from '../../api/types';
 import { Button } from '../../components/ui/Button';
@@ -16,12 +16,13 @@ import { amount as fmtAmount, assetSymbol, KIND_LABEL } from '../../lib/format';
 import { AssetPicker, useAssetCheck, type CheckState } from './AssetInput';
 import { impliedRate } from './rate';
 
-type Tab = 'deposit' | 'withdrawal' | 'exchange' | 'income' | 'transfer';
+type Tab = 'deposit' | 'withdrawal' | 'exchange' | 'income' | 'tax_refund' | 'transfer';
 
 /*
  * Rules by account kind (docs/api.md):
  *   cash:   fiat only; no income; no fee.
  *   crypto: fiat and crypto; income; optional fee on withdrawal/exchange.
+ *   tax refund: any account, fiat only.
  *   transfer: any asset between crypto accounts; fiat only if a cash account takes part.
  */
 
@@ -217,7 +218,8 @@ export function OperationDialog() {
   }, [addOperation.open]);
 
   // Which assets are allowed now.
-  const allowCrypto = tab === 'transfer' ? account?.kind === 'crypto' && target?.kind === 'crypto' : isCrypto;
+  const allowCrypto =
+    tab === 'transfer' ? account?.kind === 'crypto' && target?.kind === 'crypto' : tab === 'tax_refund' ? false : isCrypto;
   const allowFee = isCrypto && (tab === 'withdrawal' || tab === 'exchange');
   const showIncome = cryptoAccounts.length > 0;
 
@@ -325,6 +327,7 @@ export function OperationDialog() {
     { value: 'withdrawal', label: <><ArrowUpRight className="h-3.5 w-3.5" />Вывод</> },
     { value: 'exchange', label: <><RefreshCw className="h-3.5 w-3.5" />{isCrypto ? 'Покупка/продажа' : 'Обмен'}</> },
     ...(showIncome ? [{ value: 'income' as Tab, label: <><Coins className="h-3.5 w-3.5" />Доход</> }] : []),
+    { value: 'tax_refund', label: <><Landmark className="h-3.5 w-3.5" />Возврат налога</> },
     { value: 'transfer', label: <><ArrowLeftRight className="h-3.5 w-3.5" />Перевод</> },
   ];
   // A transfer stays a transfer; a simple operation cannot become one.
@@ -338,7 +341,7 @@ export function OperationDialog() {
   );
 
   return (
-    <Dialog open={addOperation.open} onClose={closeAddOperation} title={editing ? 'Изменить операцию' : 'Новая операция'} width={showIncome ? 'w-[640px]' : 'w-[560px]'}>
+    <Dialog open={addOperation.open} onClose={closeAddOperation} title={editing ? 'Изменить операцию' : 'Новая операция'} width={showIncome ? 'w-[760px]' : 'w-[640px]'}>
       <form onSubmit={submit} className="space-y-5" noValidate>
         <Segmented<Tab>
           ariaLabel="Тип операции"
@@ -432,7 +435,9 @@ export function OperationDialog() {
                       ? 'Сумма вывода'
                       : tab === 'income'
                         ? 'Получено'
-                        : 'Сумма перевода'
+                        : tab === 'tax_refund'
+                          ? 'Сумма возврата'
+                          : 'Сумма перевода'
                 }
                 value={amount}
                 onChange={setAmount}
@@ -446,6 +451,9 @@ export function OperationDialog() {
 
             {tab === 'income' && (
               <p className="-mt-2 text-xs text-subtle">Стейкинг, Earn, airdrop. Доход — это прибыль, а не пополнение: он не входит в чистый поток.</p>
+            )}
+            {tab === 'tax_refund' && (
+              <p className="-mt-2 text-xs text-subtle">Налоговый вычет, возврат НДФЛ. Это прибыль, а не пополнение: возврат не входит в чистый поток.</p>
             )}
             {tab === 'transfer' && !allowCrypto && list.some((a) => a.kind === 'crypto') && (
               <p className="-mt-2 text-xs text-subtle">Если в переводе участвует счёт с наличными — только RUB, USD или EUR.</p>
@@ -502,7 +510,7 @@ export function OperationDialog() {
                 id="op-note"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder={tab === 'income' ? 'Например, стейкинг ETH' : 'Например, зарплата'}
+                placeholder={tab === 'income' ? 'Например, стейкинг ETH' : tab === 'tax_refund' ? 'Например, вычет за ИИС' : 'Например, зарплата'}
                 maxLength={200}
               />
             </div>

@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
-from invest.accounts import Deposit, Exchange, Income, SubAccountKind, Withdrawal
+from invest.accounts import Deposit, Exchange, Income, SubAccountKind, TaxRefund, Withdrawal
 from invest.costbasis import Position, build_cost_basis
 from invest.fx import CbrRateProvider, convert
 from invest.marketdata import MarketDataStore, import_json_cache
@@ -94,6 +94,11 @@ class IncomeIn(_OpBase):
     account_id: str
 
 
+class TaxRefundIn(_OpBase):
+    type: Literal["tax_refund"]
+    account_id: str
+
+
 class TransferIn(_OpBase):
     type: Literal["transfer"]
     from_account: str
@@ -101,7 +106,7 @@ class TransferIn(_OpBase):
 
 
 OperationIn = Annotated[
-    Union[DepositIn, WithdrawalIn, ExchangeIn, IncomeIn, TransferIn], Field(discriminator="type")
+    Union[DepositIn, WithdrawalIn, ExchangeIn, IncomeIn, TaxRefundIn, TransferIn], Field(discriminator="type")
 ]
 
 
@@ -362,6 +367,9 @@ def create_app(
             elif isinstance(body, IncomeIn):
                 check_prices(body.date, body.currency)
                 rows = storage.add_income(body.account_id, body.date, money, body.note)
+            elif isinstance(body, TaxRefundIn):
+                # Fiat only: the domain rejects crypto, so no price check.
+                rows = storage.add_tax_refund(body.account_id, body.date, money, body.note)
             else:
                 check_prices(body.date, body.currency)
                 rows = storage.add_transfer(body.from_account, body.to_account, body.date, money, body.note)
@@ -386,9 +394,11 @@ def create_app(
                 elif isinstance(body, ExchangeIn):
                     check_prices(body.date, body.currency, body.bought_currency, body.fee_currency)
                     op = Exchange(body.date, money, Money(body.bought_amount, body.bought_currency), body.note, body.fee())
-                else:
+                elif isinstance(body, IncomeIn):
                     check_prices(body.date, body.currency)
                     op = Income(body.date, money, body.note)
+                else:
+                    op = TaxRefund(body.date, money, body.note)
                 rows = storage.update_operation(op_id, body.account_id, op)
         except StorageError as e:
             raise business(422, e)

@@ -4,7 +4,7 @@ export type Currency = 'RUB' | 'USD' | 'EUR';
 /** Fiat currency or crypto symbol in upper case: "RUB", "BTC", "USDT", ... */
 export type Asset = string;
 export type Kind = 'cash' | 'crypto' | 'deposit' | 'brokerage';
-export type OperationType = 'deposit' | 'withdrawal' | 'exchange' | 'income';
+export type OperationType = 'deposit' | 'withdrawal' | 'exchange' | 'income' | 'tax_refund';
 
 export const CURRENCIES: Currency[] = ['RUB', 'USD', 'EUR'];
 
@@ -164,4 +164,5 @@ export type NewOperation =
   | ({ type: 'withdrawal'; account_id: string } & OpBase & Fee)
   | ({ type: 'exchange'; account_id: string; bought_amount: string; bought_currency: Asset } & OpBase & Fee)
   | ({ type: 'income'; account_id: string } & OpBase)
+  | ({ type: 'tax_refund'; account_id: string } & OpBase)
   | ({ type: 'transfer'; from_account: string; to_account: string } & OpBase);
