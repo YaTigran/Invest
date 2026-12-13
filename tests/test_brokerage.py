@@ -245,3 +245,23 @@ def test_deal_price_fallback_for_securities_unknown_to_moex():
     # A new deal changes the price (the table is built again after a write).
     s.import_operations(acc.id, [("c", Exchange(D2, m(10, SIBN), m(85000, RUB)))])
     assert prices.price_rub(SIBN, D3) == D(8500)
+
+
+def test_api_fiat_positions_stay_per_account(client):
+    ok = lambda r: (r.status_code in (200, 201)) or pytest.fail(r.text)  # noqa: E731
+    cash = client.post("/api/accounts", json={"name": "Наличные", "kind": "cash"}).json()["id"]
+    br = client.post("/api/accounts", json={"name": "ИИС", "kind": "brokerage"}).json()["id"]
+    ok(client.post("/api/operations", json={"type": "deposit", "account_id": cash, "date": str(D1), "amount": "25000", "currency": "RUB"}))
+    ok(client.post("/api/operations", json={"type": "deposit", "account_id": br, "date": str(D1), "amount": "5000", "currency": "RUB"}))
+    ok(client.post("/api/operations", json={
+        "type": "exchange", "account_id": br, "date": str(D1), "amount": "9960", "currency": "RUB",
+        "bought_amount": "12", "bought_currency": OFZ}))
+    ok(client.post("/api/operations", json={
+        "type": "exchange", "account_id": br, "date": str(D1), "amount": "1660", "currency": "RUB",
+        "bought_amount": "2", "bought_currency": OFZ}))
+    s = client.get("/api/summary", params={"currency": "RUB", "on": str(D2)}).json()
+    rub = sorted((p["account_name"], p["amount"]) for p in s["positions"] if p["currency"] == "RUB")
+    assert rub == [("ИИС", "-6620"), ("Наличные", "25000")]  # not one row of 18380
+    ofz = [p for p in s["positions"] if p["currency"] == OFZ]
+    assert len(ofz) == 1 and ofz[0]["amount"] == "14" and ofz[0]["account_id"] is None
+    assert s["total"] == "30280.00"  # 25000 - 6620 + 14 × 850

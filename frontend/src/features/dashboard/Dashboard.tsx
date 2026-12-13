@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { Plus, Sparkles, WalletCards } from 'lucide-react';
 import { api } from '../../api/client';
+import { positionKey } from '../../api/types';
 import { EmptyState } from '../../components/EmptyState';
 import { Button } from '../../components/ui/Button';
 import { Skeleton } from '../../components/ui/Skeleton';
@@ -62,7 +63,7 @@ export function Dashboard() {
   );
 
   // Asset colours: own namespace, so they never take an account colour.
-  const positionKeys = summaryQ.data?.positions.map((p) => p.currency).join(',') ?? '';
+  const positionKeys = summaryQ.data?.positions.map(positionKey).join(',') ?? '';
   const assetSlots = useMemo(() => (positionKeys ? assignSlots(positionKeys.split(','), 'assets') : {}), [positionKeys]);
 
   // Put the fresh (polled) summary into the last point of the chart.

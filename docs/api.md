@@ -59,6 +59,9 @@ interface Operation {
   cost_amount: string | null;    // only deposit: what was paid for the whole amount (purchase price)
   cost_currency: Currency | null;
   external_id: string | null;    // set for imported operations (e.g. "alfa:1234567-000:trade:123")
+  accrued_amount: string | null; // only exchange: accrued interest (НКД) inside the fiat side of a bond deal
+  accrued_currency: Currency | null;
+  ref_asset: Asset | null;       // only income: the security (ISIN) that paid it (coupon, dividend)
 }
 
 interface Money { amount: string; currency: Asset }
@@ -87,8 +90,11 @@ interface ReturnData {
     `cost_*` (both or none): the purchase price of the whole amount, for assets bought elsewhere.
     Without it the purchase price is the market value on the date.
   - `{ type: "withdrawal", account_id, date, amount, currency, fee_amount?, fee_currency?, note? }`
-  - `{ type: "exchange",   account_id, date, amount, currency, bought_amount, bought_currency, fee_amount?, fee_currency?, note? }`
-  - `{ type: "income",     account_id, date, amount, currency, note? }`
+  - `{ type: "exchange",   account_id, date, amount, currency, bought_amount, bought_currency, fee_amount?, fee_currency?, accrued_amount?, note? }` —
+    `accrued_amount`: accrued interest (НКД) inside the fiat side of a security deal (paid on a buy, received on a sell);
+    its currency is the fiat side's. It does not change balances; `/api/profit` uses it.
+  - `{ type: "income",     account_id, date, amount, currency, ref_asset?, note? }` — `ref_asset`: the security
+    (ISIN) that paid the coupon / dividend. It does not change balances; `/api/profit` uses it.
   - `{ type: "tax_refund", account_id, date, amount, currency, note? }` — tax refund (tax deduction).
     Fiat only, any account kind. It is profit, not a deposit.
   - `{ type: "expense",    account_id, date, amount, currency, note? }` — expense (fee outside a deal,
@@ -111,7 +117,10 @@ interface ReturnData {
   ```ts
   { currency: Currency; on: string; total: string;
     accounts: { id: string; name: string; kind: Kind; value: string; holdings: Position[] }[];
-    positions: Position[] }  // whole portfolio, grouped by asset
+    positions: (Position & { account_id: string | null; account_name: string | null })[] }
+    // whole portfolio, grouped by asset. Fiat is not summed over accounts: one row per
+    // (currency, account) with account_id / account_name (cash in hand and a margin debt
+    // at the broker are different money). Securities and crypto: one row per asset, account_* = null.
 
   interface Position {
     amount: string;            // quantity of the asset (fiat in a brokerage account can be negative: margin)
@@ -144,6 +153,40 @@ interface ReturnData {
   flows = deposits/withdrawals from `start` to `end` inclusive. `end` may equal `start` (one day).
   The top-level ReturnData fields are in `currency`. `by_currency` has the same period in RUB, USD and EUR
   (always all three).
+- `GET /api/profit?currency=RUB&on=YYYY-MM-DD` (`on` default: today) — profit by asset over the whole time
+  of holding, open and closed positions (for the «Прибыль» tab). Every non-fiat asset that was ever in the portfolio:
+  ```ts
+  { currency: Currency; on: string;
+    assets: {
+      asset: Asset | "TAX_REFUND" | "OTHER_EXPENSES"; name: string | null;
+      kind: "bond" | "fund" | "share" | "other" | "tax_refund" | "expense" | null; // securities and special rows
+      status: "open" | "closed" | "tax_refund" | "expense";  // open: quantity != 0 on `on`
+      // Special rows (both are in the totals):
+      // - "TAX_REFUND" (name «Возвраты налога», status "tax_refund"): all tax_refund operations as payments;
+      //   invested/value = 0, result = payments;
+      // - "OTHER_EXPENSES" (name «Прочие расходы», status "expense"): all expense operations (margin interest,
+      //   money given away, fees outside deals) in `expenses`; result = -expenses, payments_net = price_result = 0.
+      quantity: string;            // held on `on`, all accounts
+      first_date: string | null;   // first acquisition
+      last_date: string | null;    // last operation with the asset
+      accounts: string[];          // account ids
+      invested: string;            // paid for buys incl. accrued interest; deposits from outside at cost (else market value)
+      proceeds: string;            // received from sells and redemptions incl. accrued interest; withdrawals at market value
+      payments: string;            // coupons and dividends (income with ref_asset)
+      accrued_paid: string;        // accrued interest paid on buys
+      accrued_received: string;    // accrued interest received on sells
+      payments_net: string;        // payments - accrued_paid + accrued_received (net coupons)
+      fees: string;                // fees of the deals
+      expenses: string;            // only the OTHER_EXPENSES row, else "0.00"
+      value: string;               // market value now (bonds: with current accrued interest); 0 for closed
+      price_result: string;        // result - payments_net
+      result: string;              // proceeds + payments + value - invested - fees - expenses
+      rate: string | null;         // result / (invested + fees), for the whole time (not per year)
+    }[];                           // open first, then by result (best first)
+    totals: { invested; proceeds; payments; payments_net; fees; expenses; value; price_result; result: string } }
+  ```
+  Every amount is converted at the rate of its own date. Transfers between own accounts do not change the result.
+  Income paid in the asset itself (staking) is already in `value`, so it is not in `payments`.
 - `GET /api/history?currency=RUB&start=YYYY-MM-DD&end=YYYY-MM-DD&points=60` →
   `{ date: string; total: string; accounts: Record<string, string> }[]`
   Portfolio value by date for charts. Dates are evenly spread from start to end (inclusive).
@@ -179,6 +222,7 @@ interface ReturnData {
   ```ts
   { added: number;      // new operations saved
     skipped: number;    // operations already imported before (same external_id)
+    enriched: number;   // of the skipped: got accrued interest / the source security they did not have
     securities: number; // securities found in the report (names are saved)
     period: [string, string] | null;
     warnings: string[]; // rows that were not understood (Russian)

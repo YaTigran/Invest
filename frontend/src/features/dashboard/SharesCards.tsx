@@ -1,5 +1,6 @@
-import type { Currency, Summary } from '../../api/types';
+import { positionKey, type Currency, type Summary } from '../../api/types';
 import { Skeleton } from '../../components/ui/Skeleton';
+import { HoverTip } from '../../components/ui/HoverTip';
 import { cn } from '../../components/ui/cn';
 import { slotColor } from '../../lib/colors';
 import { money, percent, toNumber } from '../../lib/format';
@@ -58,7 +59,8 @@ export function SharesCards({ summary, currency, accountSlots, assetSlots, dark,
   }));
   const assetParts: Part[] | undefined = summary?.positions.map((p) => {
     const { title, sub } = assetTitles(p);
-    return { key: p.currency, name: title, hint: sub, value: toNumber(p.value), color: slotColor(assetSlots[p.currency], dark) };
+    const key = positionKey(p);
+    return { key, name: title, hint: sub, value: toNumber(p.value), color: slotColor(assetSlots[key], dark) };
   });
 
   return (
@@ -146,23 +148,23 @@ function ShareBar({ parts, total, currency }: { parts: Part[]; total: number; cu
       {parts.map((p, i) => (
         <span
           key={p.key}
-          tabIndex={0}
-          className={cn(
-            'focus-ring group/seg relative h-full min-w-[2px]',
-            i === 0 && 'rounded-l-full',
-            i === parts.length - 1 && 'rounded-r-full',
-          )}
+          className={cn('relative h-full min-w-[2px]', i === 0 && 'rounded-l-full', i === parts.length - 1 && 'rounded-r-full')}
           style={{ flexGrow: p.value, flexBasis: 0, backgroundColor: p.color }}
         >
-          <span
-            role="tooltip"
-            className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-2 -translate-x-1/2 translate-y-1 whitespace-nowrap rounded-lg border border-line bg-surface px-3 py-2 text-xs text-muted opacity-0 shadow-pop transition-all duration-150 group-hover/seg:translate-y-0 group-hover/seg:opacity-100 group-focus/seg:translate-y-0 group-focus/seg:opacity-100"
+          {/* HoverTip рисует подсказку в портале: скрытая подсказка не расширяет страницу */}
+          <HoverTip
+            className="h-full w-full rounded-[inherit]"
+            tip={
+              <span className="block max-w-[420px] whitespace-normal">
+                <span className="font-medium text-fg">{p.name}</span>
+                {p.key === '__other' && p.hint ? <span className="ml-1">({p.hint})</span> : null}
+                <span className="num ml-2 text-fg">{percent(String(p.value / total), { signed: false })}</span>
+                <span className="num ml-2">{money(p.value, currency)}</span>
+              </span>
+            }
           >
-            <span className="font-medium text-fg">{p.name}</span>
-            {p.key === '__other' && p.hint ? <span className="ml-1">({p.hint})</span> : null}
-            <span className="num ml-2 text-fg">{percent(String(p.value / total), { signed: false })}</span>
-            <span className="num ml-2">{money(p.value, currency)}</span>
-          </span>
+            {null}
+          </HoverTip>
         </span>
       ))}
     </div>

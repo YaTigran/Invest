@@ -9,6 +9,7 @@ import { Segmented } from './ui/Segmented';
 
 const NAV: { route: Route; label: string }[] = [
   { route: 'dashboard', label: 'Обзор' },
+  { route: 'profit', label: 'Прибыль' },
   { route: 'accounts', label: 'Счета' },
   { route: 'operations', label: 'Операции' },
   { route: 'rates', label: 'Курсы валют' },

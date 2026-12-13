@@ -2,7 +2,7 @@
 // server. Enabled only by `npm run dev:mock` (VITE_MOCK=1 in dev mode).
 // Add `?empty` to the URL to start with no data. Numbers are fake.
 import { ApiError, setTransport, type Transport } from './client';
-import { isFiat, isSecurity, type Account, type Asset, type Currency, type HistoryPoint, type ImportResult, type Kind, type NewOperation, type Operation, type ReturnData, type Security } from './types';
+import { isFiat, isSecurity, type Account, type Asset, type Currency, type HistoryPoint, type ImportResult, type Kind, type NewOperation, type AssetProfit, type Operation, type Profit, type ReturnData, type Security } from './types';
 import { addMonths, daysBetween, parseISO, toISO, todayISO } from '../lib/dates';
 
 let accounts: Account[] = [];
@@ -44,9 +44,10 @@ const SECURITIES: (Security & { base: number })[] = [
   { isin: 'RU000A1038V6', name: 'ОФЗ 26238', kind: 'bond', base: 620 },
   { isin: 'RU000A10D533', name: 'Облигация БО-01 (пример)', kind: 'bond', base: 1004 },
   { isin: 'RU000A1034U7', name: 'Фонд денежного рынка (пример)', kind: 'fund', base: 1.6 },
+  { isin: 'RU000A105RV3', name: 'Облигация 001P-02 (погашена, пример)', kind: 'bond', base: 1000 },
 ];
-/** Names are "known from imports": the mock imports the last one only by POST /import/alfa. */
-const knownSecurities = new Set(['RU000A1038V6', 'RU000A10D533']);
+/** Names are "known from imports": the mock imports RU000A1034U7 only by POST /import/alfa. */
+const knownSecurities = new Set(['RU000A1038V6', 'RU000A10D533', 'RU000A105RV3']);
 function securityRub(isin: Asset, date: string): number | null {
   const s = SECURITIES.find((x) => x.isin === isin);
   if (!s) return null;
@@ -240,6 +241,9 @@ const blank = {
   cost_amount: null,
   cost_currency: null,
   external_id: null,
+  accrued_amount: null,
+  accrued_currency: null,
+  ref_asset: null,
 };
 
 function seed() {
@@ -282,16 +286,24 @@ function seed() {
   add({ account_id: bybit, type: 'exchange', date: d(10, 9), amount: '1500', currency: 'USDT', bought_amount: '0.0213', bought_currency: 'BTC', fee_amount: '0.0000213', fee_currency: 'BTC' });
   add({ account_id: bybit, type: 'exchange', date: d(9, 14), amount: '900', currency: 'USDT', bought_amount: '0.3', bought_currency: 'ETH', fee_amount: '0.9', fee_currency: 'USDT' });
   for (let m = 8; m >= 1; m--) add({ account_id: bybit, type: 'income', date: d(m, 1), amount: '0.00105', currency: 'ETH', note: 'Стейкинг ETH' });
+  // Closed crypto position: SOL bought and sold.
+  add({ account_id: bybit, type: 'exchange', date: d(9, 20), amount: '300', currency: 'USDT', bought_amount: '2', bought_currency: 'SOL' });
+  add({ account_id: bybit, type: 'exchange', date: d(7, 2), amount: '2', currency: 'SOL', bought_amount: '380', bought_currency: 'USDT', fee_amount: '0.38', fee_currency: 'USDT' });
   add({ account_id: bybit, type: 'exchange', date: d(6, 18), amount: '400', currency: 'USDT', bought_amount: '62.5', bought_currency: 'TON' });
   transfer(bybit, ledger, d(5, 22), '0.012', 'BTC');
   add({ account_id: bybit, type: 'withdrawal', date: d(3, 7), amount: '100', currency: 'USDT', fee_amount: '1', fee_currency: 'USDT', note: 'Вывод на карту' });
   add({ account_id: ledger, type: 'income', date: d(1, 20), amount: '15', currency: 'TON', note: 'Airdrop' });
   // Brokerage: two bonds, a coupon, a fee and margin (negative RUB).
   const ext = (id: string) => `alfa:mock:${id}`;
+  // Closed bond: bought with accrued interest (НКД), one coupon, redeemed.
+  add({ account_id: broker, type: 'deposit', date: d(12, 2), amount: '30000.00', currency: 'RUB', external_id: ext('in0') });
+  add({ account_id: broker, type: 'exchange', date: d(11, 3), amount: '20400.00', currency: 'RUB', bought_amount: '20', bought_currency: 'RU000A105RV3', fee_amount: '6.12', fee_currency: 'RUB', accrued_amount: '300.00', accrued_currency: 'RUB', external_id: ext('t0') });
+  add({ account_id: broker, type: 'income', date: d(9, 20), amount: '650.00', currency: 'RUB', ref_asset: 'RU000A105RV3', note: 'Купон', external_id: ext('c0') });
+  add({ account_id: broker, type: 'exchange', date: d(8, 20), amount: '20', currency: 'RU000A105RV3', bought_amount: '20000.00', bought_currency: 'RUB', note: 'Погашение', external_id: ext('r0') });
   add({ account_id: broker, type: 'deposit', date: d(6, 2), amount: '100000.00', currency: 'RUB', external_id: ext('in1') });
-  add({ account_id: broker, type: 'exchange', date: d(6, 3), amount: '61800.00', currency: 'RUB', bought_amount: '100', bought_currency: 'RU000A1038V6', fee_amount: '18.54', fee_currency: 'RUB', external_id: ext('t1') });
+  add({ account_id: broker, type: 'exchange', date: d(6, 3), amount: '61800.00', currency: 'RUB', bought_amount: '100', bought_currency: 'RU000A1038V6', fee_amount: '18.54', fee_currency: 'RUB', accrued_amount: '1250.00', accrued_currency: 'RUB', external_id: ext('t1') });
   add({ account_id: broker, type: 'exchange', date: d(5, 10), amount: '50300.00', currency: 'RUB', bought_amount: '50', bought_currency: 'RU000A10D533', note: 'В долг (маржа)', external_id: ext('t2') });
-  add({ account_id: broker, type: 'income', date: d(3, 15), amount: '3490.00', currency: 'RUB', note: 'Купон ОФЗ 26238', external_id: ext('c1') });
+  add({ account_id: broker, type: 'income', date: d(3, 15), amount: '3490.00', currency: 'RUB', ref_asset: 'RU000A1038V6', note: 'Купон ОФЗ 26238', external_id: ext('c1') });
   add({ account_id: broker, type: 'expense', date: d(2, 1), amount: '215.40', currency: 'RUB', note: 'Проценты по марже', external_id: ext('m1') });
   add({ account_id: broker, type: 'deposit', date: d(1, 12), amount: '10', currency: 'RU000A10D533', cost_amount: '9900.00', cost_currency: 'RUB', note: 'Перевод от другого брокера' });
   sortOps();
@@ -322,6 +334,14 @@ function checkRules(b: NewOperation) {
     return;
   }
   const a = acc(b.account_id);
+  if (b.type === 'exchange' && b.accrued_amount !== undefined) {
+    const fiat = isFiat(b.currency) ? b : isFiat(b.bought_currency) ? { amount: b.bought_amount } : null;
+    const sec = isSecurity(b.currency) || isSecurity(b.bought_currency);
+    if (!fiat || !sec) throw new ApiError(422, 'НКД указывается только в сделке с бумагой за валюту');
+    if (!(parseFloat(b.accrued_amount) > 0 && parseFloat(b.accrued_amount) <= parseFloat(fiat.amount)))
+      throw new ApiError(422, 'НКД должен быть частью суммы в валюте');
+  }
+  if (b.type === 'income' && b.ref_asset !== undefined && !isSecurity(b.ref_asset)) throw new ApiError(422, 'Источник дохода — ISIN бумаги');
   if (b.type === 'tax_refund' && !isFiat(b.currency)) throw new ApiError(422, 'Возврат налога можно записать только в RUB, USD или EUR');
   if (a.kind === 'brokerage' && assets.some((x) => !isFiat(x) && !isSecurity(x)))
     throw new ApiError(422, 'На брокерском счёте допустимы только RUB, USD, EUR и ценные бумаги (ISIN)');
@@ -353,14 +373,156 @@ function makeOps(b: NewOperation, id: number, id2: number, transferId: number | 
         bought_currency: b.bought_currency,
         fee_amount: b.fee_amount ?? null,
         fee_currency: b.fee_currency ?? null,
+        accrued_amount: b.accrued_amount ?? null,
+        accrued_currency: b.accrued_amount ? ((isFiat(b.currency) ? b.currency : b.bought_currency) as Currency) : null,
       },
     ];
   }
+  if (b.type === 'income') return [{ ...base, id, account_id: b.account_id, type: 'income', ref_asset: b.ref_asset ?? null }];
   if (b.type === 'withdrawal')
     return [{ ...base, id, account_id: b.account_id, type: 'withdrawal', fee_amount: b.fee_amount ?? null, fee_currency: b.fee_currency ?? null }];
   if (b.type === 'deposit')
     return [{ ...base, id, account_id: b.account_id, type: 'deposit', cost_amount: b.cost_amount ?? null, cost_currency: b.cost_currency ?? null }];
   return [{ ...base, id, account_id: b.account_id, type: b.type }];
+}
+
+/** Profit by non-fiat asset over the whole time (rough copy of the backend rules, see docs/api.md). */
+function profit(cur: Currency, on: string): Profit {
+  interface Acc {
+    invested: number; proceeds: number; payments: number; accrued_paid: number; accrued_received: number; fees: number;
+    first: string | null; last: string | null; accounts: Set<string>;
+  }
+  const m = new Map<Asset, Acc>();
+  const get = (a: Asset, o: Operation) => {
+    let x = m.get(a);
+    if (!x) {
+      x = { invested: 0, proceeds: 0, payments: 0, accrued_paid: 0, accrued_received: 0, fees: 0, first: null, last: null, accounts: new Set() };
+      m.set(a, x);
+    }
+    x.last = o.date;
+    x.accounts.add(o.account_id);
+    return x;
+  };
+  const sorted = [...ops].filter((o) => o.date <= on).sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.id - y.id));
+  for (const o of sorted) {
+    const conv = (amt: string, asset: Asset) => toCur(parseFloat(amt), asset, cur, o.date);
+    const fee = o.fee_amount && o.fee_currency ? conv(o.fee_amount, o.fee_currency) : 0;
+    if (o.transfer_id !== null) {
+      if (!isFiat(o.currency)) get(o.currency, o);
+      continue;
+    }
+    if (o.type === 'deposit' && !isFiat(o.currency)) {
+      const x = get(o.currency, o);
+      x.first ??= o.date;
+      x.invested += o.cost_amount && o.cost_currency ? conv(o.cost_amount, o.cost_currency) : conv(o.amount, o.currency);
+    } else if (o.type === 'withdrawal' && !isFiat(o.currency)) {
+      const x = get(o.currency, o);
+      x.proceeds += conv(o.amount, o.currency);
+      x.fees += fee;
+    } else if (o.type === 'exchange' && o.bought_currency && o.bought_amount) {
+      const sold = o.currency;
+      const got = o.bought_currency;
+      const deal = isFiat(sold) ? conv(o.amount, sold) : isFiat(got) ? conv(o.bought_amount, got) : conv(o.amount, sold);
+      const accrued = o.accrued_amount && o.accrued_currency ? conv(o.accrued_amount, o.accrued_currency) : 0;
+      if (!isFiat(got)) {
+        const x = get(got, o);
+        x.first ??= o.date;
+        x.invested += deal;
+        x.accrued_paid += accrued;
+        x.fees += fee;
+      }
+      if (!isFiat(sold)) {
+        const x = get(sold, o);
+        x.proceeds += deal;
+        x.accrued_received += accrued;
+        if (isFiat(got)) x.fees += fee;
+      }
+    } else if (o.type === 'income') {
+      if (o.ref_asset) get(o.ref_asset, o).payments += conv(o.amount, o.currency);
+      else if (!isFiat(o.currency)) get(o.currency, o).first ??= o.date; // staking: already in value
+    }
+  }
+  // All tax refunds: one extra row (asset "TAX_REFUND"), payments only.
+  const refunds = sorted.filter((o) => o.type === 'tax_refund');
+  const refundSum = refunds.reduce((t, o) => t + toCur(parseFloat(o.amount), o.currency, cur, o.date), 0);
+  const qty: Record<Asset, number> = {};
+  for (const a of accounts) {
+    const b = balances(a.id, on);
+    for (const k of Object.keys(b)) qty[k] = (qty[k] ?? 0) + b[k];
+  }
+  const assets = [...m.entries()].map(([asset, x]) => {
+    const q = qty[asset] ?? 0;
+    const value = Math.abs(q) > 1e-12 ? toCur(q, asset, cur, on) : 0;
+    const result = x.proceeds + x.payments + value - x.invested - x.fees;
+    const paymentsNet = x.payments - x.accrued_paid + x.accrued_received;
+    const sec = SECURITIES.find((y) => y.isin === asset);
+    return {
+      asset,
+      name: sec && knownSecurities.has(asset) ? sec.name : null,
+      kind: (sec ? sec.kind : null) as AssetProfit['kind'],
+      status: (Math.abs(q) > 1e-12 ? 'open' : 'closed') as AssetProfit['status'],
+      quantity: q8(q),
+      first_date: x.first,
+      last_date: x.last,
+      accounts: [...x.accounts],
+      invested: s2(x.invested),
+      proceeds: s2(x.proceeds),
+      payments: s2(x.payments),
+      accrued_paid: s2(x.accrued_paid),
+      accrued_received: s2(x.accrued_received),
+      payments_net: s2(paymentsNet),
+      fees: s2(x.fees),
+      expenses: s2(0),
+      value: s2(value),
+      price_result: s2(result - paymentsNet),
+      result: s2(result),
+      rate: x.invested + x.fees > 0 ? (result / (x.invested + x.fees)).toFixed(6) : null,
+    };
+  });
+  assets.sort((a, b) => (a.status !== b.status ? (a.status === 'open' ? -1 : 1) : parseFloat(b.result) - parseFloat(a.result)));
+  if (refunds.length) {
+    const z = s2(0);
+    assets.push({
+      asset: 'TAX_REFUND',
+      name: 'Возвраты налога',
+      kind: 'tax_refund',
+      status: 'tax_refund',
+      quantity: '0',
+      first_date: refunds[0].date,
+      last_date: refunds[refunds.length - 1].date,
+      accounts: [...new Set(refunds.map((o) => o.account_id))],
+      invested: z,
+      proceeds: z,
+      payments: s2(refundSum),
+      accrued_paid: z,
+      accrued_received: z,
+      payments_net: s2(refundSum),
+      fees: z,
+      expenses: z,
+      value: z,
+      price_result: z,
+      result: s2(refundSum),
+      rate: null,
+    });
+  }
+  const sum = (k: 'invested' | 'proceeds' | 'payments' | 'payments_net' | 'fees' | 'expenses' | 'value' | 'price_result' | 'result') =>
+    s2(assets.reduce((t, a) => t + parseFloat(a[k]), 0));
+  return {
+    currency: cur,
+    on,
+    assets,
+    totals: {
+      invested: sum('invested'),
+      proceeds: sum('proceeds'),
+      payments: sum('payments'),
+      payments_net: sum('payments_net'),
+      fees: sum('fees'),
+      expenses: sum('expenses'),
+      value: sum('value'),
+      price_result: sum('price_result'),
+      result: sum('result'),
+    },
+  };
 }
 
 let importCount = 0;
@@ -468,6 +630,7 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
     const positions = [...all.entries()].map(([asset, l]) => position(asset, l, on, cur));
     return { currency: cur, on, total: s2(list.reduce((s, a) => s + parseFloat(a.value), 0)), accounts: list, positions };
   }
+  if (method === 'GET' && p === '/profit') return profit(cur, q('on') ?? today);
   if (method === 'GET' && p === '/returns') {
     const start = q('start')!;
     const end = q('end')!;
@@ -556,7 +719,7 @@ const handle = async (method: string, path: string, body: unknown): Promise<unkn
       knownSecurities.add('RU000A1034U7');
       added.push(
         { ...blank, id: nextOp++, account_id: a.id, type: 'exchange', date: start, amount: '1600.00', currency: 'RUB', bought_amount: '1000', bought_currency: 'RU000A1034U7', external_id: 'alfa:mock:t3' },
-        { ...blank, id: nextOp++, account_id: a.id, type: 'income', date: today, amount: '1250.00', currency: 'RUB', note: 'Купон', external_id: 'alfa:mock:c2' },
+        { ...blank, id: nextOp++, account_id: a.id, type: 'income', date: today, amount: '1250.00', currency: 'RUB', ref_asset: 'RU000A1038V6', note: 'Купон', external_id: 'alfa:mock:c2' },
       );
       ops = [...added, ...ops];
       sortOps();

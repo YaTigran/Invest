@@ -11,6 +11,7 @@ import type {
   Operation,
   PriceCheck,
   Prices,
+  Profit,
   Returns,
   Security,
   SecurityCheck,
@@ -120,6 +121,9 @@ export const api = {
     call<Returns>('GET', `/returns${qs({ currency, start, end })}`, undefined, signal),
   history: (currency: Currency, start: string, end: string, points: number, signal?: AbortSignal) =>
     call<HistoryPoint[]>('GET', `/history${qs({ currency, start, end, points })}`, undefined, signal),
+
+  profit: (currency: Currency, on?: string, signal?: AbortSignal) =>
+    call<Profit>('GET', `/profit${qs({ currency, on })}`, undefined, signal),
 
   prices: (currency: Currency, signal?: AbortSignal) => call<Prices>('GET', `/prices${qs({ currency })}`, undefined, signal),
   checkAsset: (asset: string, signal?: AbortSignal) =>

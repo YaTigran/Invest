@@ -36,7 +36,7 @@ from invest.accounts import (
 from invest.money import Asset, Money, normalize_asset
 from invest.portfolio import Portfolio
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 OPERATIONS_TABLE = """
 CREATE TABLE operations (
@@ -55,7 +55,10 @@ CREATE TABLE operations (
     note            TEXT NOT NULL DEFAULT '',
     cost_amount     TEXT,
     cost_currency   TEXT,
-    external_id     TEXT
+    external_id     TEXT,
+    accrued_amount  TEXT,
+    accrued_currency TEXT,
+    ref_asset       TEXT
 );
 """
 
@@ -124,6 +127,9 @@ class OperationRow:
     cost_amount: Decimal | None = None
     cost_currency: Asset | None = None
     external_id: str | None = None
+    accrued_amount: Decimal | None = None
+    accrued_currency: Asset | None = None
+    ref_asset: Asset | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +143,7 @@ class SecurityRow:
 class ImportStats:
     added: int    # new operations saved
     skipped: int  # operations with an external id that is already in the database
+    enriched: int = 0  # already saved operations that got accrued interest or a source security
 
 
 def _locked(method):
@@ -180,9 +187,19 @@ class Storage:
             backup = Path(f"{self.path}.bak-v{version}")
             if not backup.exists():
                 c.execute("VACUUM INTO ?", (str(backup),))
-        if version < 4:
+        if version == 4:
+            # v4 -> v5: accrued interest of a deal and the source security of an income. New columns only.
+            c.executescript(
+                "BEGIN;"
+                "ALTER TABLE operations ADD COLUMN accrued_amount TEXT;"
+                "ALTER TABLE operations ADD COLUMN accrued_currency TEXT;"
+                "ALTER TABLE operations ADD COLUMN ref_asset TEXT;"
+                f"PRAGMA user_version = {SCHEMA_VERSION};"
+                "COMMIT;"
+            )
+        elif version < 4:
             # v1 -> v2: income type and fee columns. v2 -> v3: tax_refund type.
-            # v3 -> v4: expense type, deposit cost, external id, securities table.
+            # v3 -> v4: expense type, deposit cost, external id, securities table. v4 -> v5: see above.
             # SQLite cannot change a CHECK, so the table is created again and the rows are copied.
             cols = "id, account_id, type, date, amount, currency, bought_amount, bought_currency, counterparty, transfer_id, note"
             if version >= 2:
@@ -332,9 +349,28 @@ class Storage:
                     raise StorageError("Импорт не поддерживает переводы между счетами")
                 op_id = self._insert(c, account_id, op)
                 c.execute("UPDATE operations SET external_id = ? WHERE id = ?", (ext, op_id))
-            if new:
+            # Already imported operations: fill only the empty extra fields (accrued interest,
+            # source security). Amounts and dates are not changed, also if the user edited them.
+            enriched = 0
+            for ext, op in items:
+                if ext not in known:
+                    continue
+                accrued = getattr(op, "accrued", None)
+                ref = getattr(op, "asset", None)
+                if accrued is not None:
+                    enriched += c.execute(
+                        "UPDATE operations SET accrued_amount = ?, accrued_currency = ?"
+                        " WHERE external_id = ? AND type = 'exchange' AND accrued_amount IS NULL",
+                        (str(accrued.amount), str(accrued.currency), ext),
+                    ).rowcount
+                if ref is not None:
+                    enriched += c.execute(
+                        "UPDATE operations SET ref_asset = ? WHERE external_id = ? AND type = 'income' AND ref_asset IS NULL",
+                        (ref, ext),
+                    ).rowcount
+            if new or enriched:
                 self._check_accounts({account_id})
-        return ImportStats(added=len(new), skipped=len(items) - len(new))
+        return ImportStats(added=len(new), skipped=len(items) - len(new), enriched=enriched)
 
     # --- securities ---------------------------------------------------------
 
@@ -489,6 +525,7 @@ class Storage:
     _COLUMNS = (
         "account_id", "type", "date", "amount", "currency", "bought_amount", "bought_currency",
         "fee_amount", "fee_currency", "counterparty", "note", "cost_amount", "cost_currency",
+        "accrued_amount", "accrued_currency", "ref_asset",
     )
 
     @staticmethod
@@ -510,6 +547,8 @@ class Storage:
             raise TypeError(f"Unknown operation {op!r}")
         fee = getattr(op, "fee", None)
         cost = getattr(op, "cost", None)
+        accrued = getattr(op, "accrued", None)
+        ref = getattr(op, "asset", None) if isinstance(op, Income) else None
         return (
             account_id,
             type_,
@@ -524,6 +563,9 @@ class Storage:
             op.note or "",
             str(cost.amount) if cost else None,
             str(cost.currency) if cost else None,
+            str(accrued.amount) if accrued else None,
+            str(accrued.currency) if accrued else None,
+            ref,
         )
 
     @classmethod
@@ -569,6 +611,9 @@ def _op_row(r: sqlite3.Row) -> OperationRow:
         cost_amount=dec("cost_amount"),
         cost_currency=asset("cost_currency"),
         external_id=r["external_id"],
+        accrued_amount=dec("accrued_amount"),
+        accrued_currency=asset("accrued_currency"),
+        ref_asset=r["ref_asset"],
     )
 
 
@@ -581,12 +626,13 @@ def _to_domain(op: OperationRow) -> Operation:
     if op.type == "withdrawal":
         return Withdrawal(op.date, amount, op.counterparty, op.note, fee)
     if op.type == "income":
-        return Income(op.date, amount, op.note)
+        return Income(op.date, amount, op.note, op.ref_asset)
     if op.type == "tax_refund":
         return TaxRefund(op.date, amount, op.note)
     if op.type == "expense":
         return Expense(op.date, amount, op.note)
-    return Exchange(op.date, amount, Money(op.bought_amount, op.bought_currency), op.note, fee)
+    accrued = Money(op.accrued_amount, op.accrued_currency) if op.accrued_amount is not None else None
+    return Exchange(op.date, amount, Money(op.bought_amount, op.bought_currency), op.note, fee, accrued)
 
 
 _KIND_NAMES = {
@@ -620,4 +666,10 @@ def _humanize(e: ValueError, kind: SubAccountKind | None = None) -> str:
         return f"Криптовалюта недоступна для {where}. Ценную бумагу укажите кодом ISIN"
     if text.startswith("Deposit cost must be fiat"):
         return "Цена покупки должна быть в RUB, USD или EUR"
+    if text.startswith("Accrued interest needs"):
+        return "НКД указывается только в сделке с ценной бумагой за RUB, USD или EUR"
+    if text.startswith("Accrued interest must be"):
+        return "НКД — это часть суммы сделки в деньгах: не больше этой суммы и в той же валюте"
+    if text.startswith("Income source must be a security"):
+        return "Источник дохода — это ценная бумага (ISIN)"
     return text

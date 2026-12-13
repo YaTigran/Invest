@@ -13,6 +13,8 @@ import { useApp } from '../../lib/app';
 import { todayISO } from '../../lib/dates';
 import { normalizeAmount, sanitizeAmountInput } from '../../lib/decimal';
 import { amount as fmtAmount, assetSymbol, KIND_LABEL, price as fmtPrice } from '../../lib/format';
+import { useSecurities } from '../../lib/securities';
+import { useApi } from '../../lib/useApi';
 import { assetAllowed, AssetPicker, useAssetCheck, type AssetMode, type CheckState } from './AssetInput';
 import { impliedRate } from './rate';
 
@@ -172,6 +174,7 @@ export function OperationDialog() {
   // Income: crypto (staking) and brokerage (coupons, dividends) accounts.
   const incomeAccounts = useMemo(() => list.filter((a) => a.kind === 'crypto' || a.kind === 'brokerage'), [list]);
   const today = meta?.today ?? todayISO();
+  const securities = useSecurities();
 
   const [tab, setTab] = useState<Tab>('deposit');
   const [accountId, setAccountId] = useState('');
@@ -187,6 +190,9 @@ export function OperationDialog() {
   const [costOn, setCostOn] = useState(false);
   const [cost, setCost] = useState('');
   const [costCurrency, setCostCurrency] = useState<Currency>('RUB');
+  // Brokerage only: accrued interest (НКД) inside the fiat side of a bond deal; the security that paid an income.
+  const [accrued, setAccrued] = useState('');
+  const [refAsset, setRefAsset] = useState<Asset>('');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -215,6 +221,8 @@ export function OperationDialog() {
     setCostOn(false);
     setCost('');
     setCostCurrency('RUB');
+    setAccrued('');
+    setRefAsset('');
     setNote('');
     setError(null);
     setTouched(false);
@@ -262,6 +270,8 @@ export function OperationDialog() {
           setCost(show(op.cost_amount));
           setCostCurrency(op.cost_currency);
         }
+        setAccrued(show(op.accrued_amount));
+        setRefAsset(op.ref_asset ?? '');
         setNote(op.note);
       }
     }
@@ -282,6 +292,22 @@ export function OperationDialog() {
   const showIncome = incomeAccounts.length > 0;
   // Purchase price: only for a deposit of a non-fiat asset from outside.
   const allowCost = tab === 'deposit' && !!asset && !isFiat(asset);
+  // НКД: a brokerage deal of a security for fiat (one side fiat, the other not).
+  const allowAccrued = isBrokerage && tab === 'exchange' && !!asset && !!boughtAsset && isFiat(asset) !== isFiat(boughtAsset);
+  const fiatSide: Asset = isFiat(asset) ? asset : boughtAsset;
+  // Which security paid the income: brokerage only.
+  const allowRef = isBrokerage && tab === 'income';
+  // Securities for «За какую бумагу»: known from imports plus every ISIN in the account's operations
+  // (bonds entered by hand are not in /api/securities).
+  const accountOps = useApi(addOperation.open && allowRef ? (s) => api.operations(accountId, s) : null, [addOperation.open, allowRef, accountId]);
+  const refOptions = useMemo(() => {
+    const isins = new Set(securities.keys());
+    for (const o of accountOps.data ?? []) for (const a of [o.currency, o.bought_currency]) if (a && isSecurity(a)) isins.add(a);
+    if (refAsset) isins.add(refAsset);
+    return [...isins]
+      .map((isin) => ({ isin, name: securities.get(isin)?.name ?? null }))
+      .sort((a, b) => (a.name ?? `я${a.isin}`).localeCompare(b.name ?? `я${b.isin}`, 'ru'));
+  }, [securities, accountOps.data, refAsset]);
 
   // Income: only crypto and brokerage accounts.
   useEffect(() => {
@@ -315,6 +341,7 @@ export function OperationDialog() {
   const boughtN = normalizeAmount(bought);
   const feeN = normalizeAmount(fee);
   const costN = normalizeAmount(cost);
+  const accruedN = normalizeAmount(accrued);
 
   const assetCheck = useAssetCheck(asset, addOperation.open && allowCrypto, mode);
   const boughtCheck = useAssetCheck(boughtAsset, addOperation.open && allowCrypto && tab === 'exchange', mode);
@@ -356,6 +383,11 @@ export function OperationDialog() {
       if (feeErr) return feeErr;
     }
     if (allowCost && costOn && !costN) return 'Укажите цену покупки или уберите её';
+    if (allowAccrued && accrued.trim()) {
+      if (!accruedN) return 'Укажите НКД больше нуля или очистите поле';
+      const fiatN = isFiat(asset) ? amountN : boughtN;
+      if (fiatN && parseFloat(accruedN) > parseFloat(fiatN)) return 'НКД входит в сумму сделки и не может быть больше неё';
+    }
     return null;
   };
 
@@ -370,10 +402,12 @@ export function OperationDialog() {
     const base = { date, amount: amountN!, currency: asset, ...(note.trim() ? { note: note.trim() } : {}) };
     const feePart = feeOn && feeN ? { fee_amount: feeN, fee_currency: feeAsset } : {};
     const costPart = allowCost && costOn && costN ? { cost_amount: costN, cost_currency: costCurrency } : {};
+    const accruedPart = allowAccrued && accruedN ? { accrued_amount: accruedN } : {};
     let body: NewOperation;
     if (tab === 'transfer') body = { type: 'transfer', from_account: accountId, to_account: toId, ...base };
     else if (tab === 'exchange')
-      body = { type: 'exchange', account_id: accountId, bought_amount: boughtN!, bought_currency: boughtAsset, ...base, ...feePart };
+      body = { type: 'exchange', account_id: accountId, bought_amount: boughtN!, bought_currency: boughtAsset, ...base, ...feePart, ...accruedPart };
+    else if (tab === 'income') body = { type: 'income', account_id: accountId, ...base, ...(allowRef && refAsset ? { ref_asset: refAsset } : {}) };
     else if (tab === 'withdrawal') body = { type: 'withdrawal', account_id: accountId, ...base, ...feePart };
     else if (tab === 'deposit') body = { type: 'deposit', account_id: accountId, ...base, ...costPart };
     else body = { type: tab, account_id: accountId, ...base };
@@ -500,6 +534,27 @@ export function OperationDialog() {
                   <span className="text-subtle">{isCrypto || isBrokerage ? 'Цена сделки' : 'Курс обмена'}</span>
                   <span className="num font-medium text-muted">{rate ?? '—'}</span>
                 </div>
+                {allowAccrued && (
+                  <div className="mt-3 flex items-center justify-between gap-4 border-t border-line pt-3">
+                    <label htmlFor="op-accrued" className="text-xs text-subtle">
+                      <span className="text-[13px] font-medium text-muted">НКД</span> · необязательно. Накопленный купонный доход внутри суммы в{' '}
+                      {assetSymbol(fiatSide)}: уплачен при покупке, получен при продаже
+                    </label>
+                    <div className="relative w-[180px] shrink-0">
+                      <Input
+                        id="op-accrued"
+                        inputMode="decimal"
+                        autoComplete="off"
+                        placeholder="0,00"
+                        value={accrued}
+                        invalid={touched && !!accrued.trim() && !accruedN}
+                        onChange={(e) => setAccrued(sanitizeAmountInput(e.target.value))}
+                        className="num pr-9"
+                      />
+                      <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-sm text-subtle">{assetSymbol(fiatSide)}</span>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <AmountField
@@ -527,9 +582,25 @@ export function OperationDialog() {
               />
             )}
 
+            {allowRef && (
+              <div>
+                <Label htmlFor="op-ref" hint="необязательно">
+                  За какую бумагу
+                </Label>
+                <Select id="op-ref" value={refAsset} onChange={(e) => setRefAsset(e.target.value)}>
+                  <option value="">Не указана</option>
+                  {refOptions.map((x) => (
+                    <option key={x.isin} value={x.isin}>
+                      {x.name ? `${x.name} · ${x.isin}` : x.isin}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
             {tab === 'income' && (
               <p className="-mt-2 text-xs text-subtle">
                 {isBrokerage ? 'Купоны, дивиденды.' : 'Стейкинг, Earn, airdrop.'} Доход — это прибыль, а не пополнение: он не входит в чистый поток.
+                {isBrokerage && ' С бумагой выплата попадёт в её прибыль на вкладке «Прибыль».'}
               </p>
             )}
             {tab === 'expense' && (

@@ -26,7 +26,7 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 
@@ -69,6 +69,9 @@ class ImportResult:
     # Planned positions at the end of the report (forward_rest), zero rows omitted.
     expected: dict[str, Decimal] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # Registration numbers of bond issues seen in coupon and redemption rows.
+    # The caller can map them to ISINs (for example, from MOEX) and pass `regnumbers`.
+    coupon_regnumbers: set[str] = field(default_factory=set)
 
 
 # --- XML helpers -----------------------------------------------------------
@@ -233,7 +236,10 @@ _REPO_RE = re.compile(r"репо\s*ч\.?\s*([12])", re.IGNORECASE)
 _NKD_COMMENT_RE = re.compile(r"^(?:(репо\s*ч\.?\s*[12])\s*)?[cс]\s+(.*)$", re.IGNORECASE)
 _FUND_RE = re.compile(r"(?<![A-Za-zА-Яа-я])(БПИФ|ОПИФ|ИПИФ|ЗПИФ|ПИФ|ETF)(?![A-Za-zА-Яа-я])", re.IGNORECASE)
 _BOND_RE = re.compile(r"(?<![A-Za-zА-Яа-я])(ОФЗ|БО)(?![A-Za-zА-Яа-я])|\d{3}[РP]-|облигац", re.IGNORECASE)
-_LEGAL_FORMS = {"облигации", "пао", "ооо", "ао", "оао", "зао", "нко", "мфк", "биржевые"}
+_LEGAL_FORMS = {"облигации", "пао", "ооо", "ао", "оао", "зао", "нко", "мфк", "биржевые", "серии", "серия"}
+_REGNO_RE = re.compile(r"погашени[еяи]\s+(?:купона|номинала)\s+([0-9A-ZА-Я][0-9A-ZА-Я-]*)", re.IGNORECASE)
+_RECORD_DATE_RE = re.compile(r"д\.\s*ф\.\s*(\d{2}\.\d{2}\.\d{2,4})", re.IGNORECASE)
+_OFZ_REGNO_RE = re.compile(r"^(\d{5})RMFS$", re.IGNORECASE)
 
 
 def _repo_leg(comment: str) -> int | None:
@@ -262,18 +268,55 @@ def _issuer_tokens(comment: str) -> list[str]:
     return [w for w in words if len(w) >= 2 and w not in _LEGAL_FORMS]
 
 
+def _regno(comment: str) -> str | None:
+    """Registration number of the issue: 'погашение купона 4B02-01-55038-E-002P (...)' -> '4B02-01-55038-E-002P'."""
+    m = _REGNO_RE.search(comment)
+    return m.group(1).upper() if m else None
+
+
+def _record_date(comment: str) -> date | None:
+    """Record date: '... д.ф.20.02.26' -> 2026-02-20."""
+    m = _RECORD_DATE_RE.search(comment)
+    if not m:
+        return None
+    value = m.group(1)
+    try:
+        return datetime.strptime(value, "%d.%m.%y" if len(value) == 8 else "%d.%m.%Y").date()
+    except ValueError:
+        return None
+
+
 def _name_score(tokens: list[str], name: str) -> int:
     target = _norm(name)
     return sum(1 for t in tokens if t in target)
+
+
+def _security_moves(op: Operation) -> list[Money]:
+    """Signed changes of securities made by an operation."""
+    if isinstance(op, Exchange):
+        moves = [-op.sold, op.bought]
+    elif isinstance(op, Deposit):
+        moves = [op.amount]
+    elif isinstance(op, Withdrawal):
+        moves = [-op.amount]
+    else:
+        return []
+    return [m for m in moves if is_security(m.currency)]
 
 
 # --- Parser ------------------------------------------------------------------
 
 
 class _Parser:
-    def __init__(self, data: bytes, cost_overrides: dict[str, Money] | None):
+    def __init__(
+        self, data: bytes, cost_overrides: dict[str, Money] | None, regnumbers: dict[str, str] | None = None
+    ):
         self.root = ET.fromstring(data)
         self.cost_overrides = dict(cost_overrides or {})
+        self.regnumbers = {k.strip().upper(): v.strip().upper() for k, v in (regnumbers or {}).items()}
+        self.coupon_regnumbers: set[str] = set()
+        # Income ops (coupons, dividends, amortization) whose security is to be found: id -> cash row.
+        self.incomes: dict[str, _Cash] = {}
         self.warnings: list[str] = []
         self.account = ""
         self.securities: dict[str, SecurityRef] = {}
@@ -556,13 +599,37 @@ class _Parser:
                     f"{', '.join(_d(d) for d in sorted(other_days))}; взята дата расчётов сделки."
                 )
 
+            accrued = self.accrued(t, currency, amount)
             money = Money(abs(amount), currency)
             security = Money(abs(t.qty), t.isin)
             if direction > 0:
-                op = Exchange(t.settle, sold=money, bought=security, note=f"Покупка: {t.name}", fee=fee)
+                op = Exchange(
+                    t.settle, sold=money, bought=security, note=f"Покупка: {t.name}", fee=fee, accrued=accrued
+                )
             else:
-                op = Exchange(t.settle, sold=security, bought=money, note=f"Продажа: {t.name}", fee=fee)
+                op = Exchange(
+                    t.settle, sold=security, bought=money, note=f"Продажа: {t.name}", fee=fee, accrued=accrued
+                )
             self.emit(f"alfa:{self.account}:trade:{t.no}", op, t.when)
+
+    def accrued(self, t: _Trade, currency: str, amount: Decimal) -> Money | None:
+        """Accrued interest of a deal: the matched 'НКД по сделке' rows, or the deal table without money rows."""
+        rows = [r for r in t.cash if r.oper_type.lower().startswith("нкд")]
+        if rows:
+            if any(r.currency != currency for r in rows):
+                self.warn(f"НКД в другой валюте у {t.describe()}: НКД не указан.")
+                return None
+            value = sum((r.amount for r in rows), Decimal(0))
+        elif not t.cash and t.nkd:
+            value = -_sign(t.qty) * t.nkd
+        else:
+            return None
+        if value == 0:
+            return None
+        if _sign(value) != _sign(amount) or abs(value) > abs(amount):
+            self.warn(f"НКД {value} не согласуется с суммой {amount} у {t.describe()}: НКД не указан.")
+            return None
+        return Money(abs(value), currency)
 
     def build_repo(self) -> None:
         repo = [t for t in self.trades if _repo_leg(t.comment) is not None]
@@ -628,6 +695,10 @@ class _Parser:
         redemptions = []
         for r in rows:
             text = f"{r.oper_type} {r.comment}".lower()
+            if "погашени" in text:
+                regno = _regno(r.comment)
+                if regno:
+                    self.coupon_regnumbers.add(regno)
             money = Money(abs(r.amount), r.currency)
             op: Operation | None = None
             if "погашение купона" in text or text.startswith("купон"):
@@ -635,11 +706,13 @@ class _Parser:
                 issue = re.sub(r"\s*д\.ф\.\s*[\d.]+\s*$", "", issue)
                 if r.amount > 0:
                     op = Income(r.day, money, note=f"Купон: {issue}")
+                    self.incomes[r.external_id] = r
                 else:
                     self.warn(f"Отрицательный купон, пропущен: {r.describe()}.")
             elif "частичное погашение" in text:
                 if r.amount > 0:
                     op = Income(r.day, money, note=f"Частичное погашение номинала: {r.comment}")
+                    self.incomes[r.external_id] = r
                     self.warn(
                         f"Частичное погашение (амортизация) учтено как доход: {r.describe()}. "
                         f"Цена бумаги после амортизации ниже: проверьте."
@@ -652,6 +725,7 @@ class _Parser:
             elif "дивиденд" in text:
                 if r.amount > 0:
                     op = Income(r.day, money, note=f"Дивиденды: {r.comment}")
+                    self.incomes[r.external_id] = r
                 else:
                     self.warn(f"Отрицательные дивиденды, пропущены: {r.describe()}.")
             elif "ндфл" in text or "налог" in text:
@@ -740,6 +814,79 @@ class _Parser:
         )
         self.emit(f"alfa:{self.account}:redemption:{move.day.isoformat()}:{move.isin}", op, move.when)
 
+    def resolve_income_assets(self) -> None:
+        """Set `Income.asset`: the security that paid a coupon, a dividend or an amortization.
+
+        1. The registration number of the comment is in `regnumbers`.
+        2. Else the only security held at the record date (before the payment) whose
+           name matches the issuer of the comment. Securities known (by `regnumbers`)
+           to be other issues are not candidates.
+
+        The report has no opening positions. They are the end positions minus the change
+        made by all operations (not below zero): so a report that starts after a purchase works too.
+        """
+        self.opening: dict[str, Decimal] = defaultdict(Decimal)
+        for asset, qty in self.expected.items():
+            if is_security(asset):
+                self.opening[asset] += qty
+        for _, _, _, item in self.out:
+            for m in _security_moves(item.op):
+                self.opening[m.currency] -= m.amount
+        # Below zero means the positions do not agree with the operations: do not guess.
+        self.opening = {a: q for a, q in self.opening.items() if q > 0}
+        for i, (day, when, seq, item) in enumerate(self.out):
+            row = self.incomes.get(item.external_id)
+            if row is None:
+                continue
+            isin, reason = self.find_income_asset(row, i)
+            if isin is None:
+                self.warn(f"Не найдена бумага для дохода {row.describe()}: {reason}.")
+                continue
+            self.out[i] = (day, when, seq, ImportedOperation(item.external_id, replace(item.op, asset=isin)))
+
+    def holdings(self, before: int, on: date) -> dict[str, Decimal]:
+        """Securities held at the end of day `on`, counting only operations before index `before`."""
+        result: dict[str, Decimal] = defaultdict(Decimal, self.opening)
+        for day, _, _, item in self.out[:before]:
+            if day <= on:
+                for m in _security_moves(item.op):
+                    result[m.currency] += m.amount
+        return {a: q for a, q in result.items() if q > 0}
+
+    def find_income_asset(self, row: _Cash, index: int) -> tuple[str | None, str]:
+        regno = _regno(row.comment)
+        if regno and regno in self.regnumbers:
+            isin = self.regnumbers[regno]
+            if is_security(isin):
+                return isin, ""
+            self.warn(f"Неверный ISIN {isin!r} для рег. номера {regno}.")
+        record = _record_date(row.comment)
+        on = record if record is not None and record <= row.day else row.day
+        other_issues = {isin for r, isin in self.regnumbers.items() if r != regno}
+        held = [a for a in self.holdings(index, on) if a not in other_issues]
+        if not held:
+            return None, f"на {_d(on)} нет подходящих бумаг на счёте"
+
+        def name(isin: str) -> str:
+            ref = self.securities.get(isin)
+            return ref.name if ref else isin
+
+        ofz = _OFZ_REGNO_RE.match(regno or "")
+        if ofz:
+            # Federal loan bonds: '26254RMFS' is 'ОФЗ 26254'.
+            found = [a for a in held if "офз" in _norm(name(a)) and ofz.group(1) in _norm(name(a))]
+        else:
+            tokens = _issuer_tokens(row.comment)
+            scores = {a: _name_score(tokens, name(a)) for a in held}
+            best = max(scores.values(), default=0)
+            found = [a for a, sc in scores.items() if sc == best] if best > 0 else []
+        if len(found) == 1:
+            return found[0], ""
+        if not found:
+            return None, f"на {_d(on)} среди бумаг на счёте нет эмитента из комментария"
+        names = ", ".join(f"{name(a)} ({a})" for a in sorted(found))
+        return None, f"на {_d(on)} подходят несколько бумаг: {names}; нужен ISIN для рег. номера {regno}"
+
     def period(self) -> tuple[date, date] | None:
         days = [r.day for r in self.cash] + [m.day for m in self.moves]
         days += [t.settle for t in self.trades if not t.pending]
@@ -758,6 +905,7 @@ class _Parser:
         self.build_moves(redemptions)
 
         self.out.sort(key=lambda x: (x[0], x[1], x[2]))
+        self.resolve_income_assets()
         operations = []
         seen: dict[str, int] = defaultdict(int)
         for _, _, _, item in self.out:
@@ -774,13 +922,22 @@ class _Parser:
             securities=list(self.securities.values()),
             expected={a: _clean(v) for a, v in self.expected.items() if v != 0},
             warnings=self.warnings,
+            coupon_regnumbers=set(self.coupon_regnumbers),
         )
 
 
-def parse_alfa_report(data: bytes, cost_overrides: dict[str, Money] | None = None) -> ImportResult:
+def parse_alfa_report(
+    data: bytes,
+    cost_overrides: dict[str, Money] | None = None,
+    regnumbers: dict[str, str] | None = None,
+) -> ImportResult:
     """Parse an Alfa-Investments broker report (XML) into operations of a brokerage account.
 
     `cost_overrides` maps an ISIN to what was paid for the securities moved in from
     another broker (the whole amount, in fiat). Without it the deposit has no cost.
+
+    `regnumbers` maps a registration number of an issue ("4B02-01-55038-E-002P",
+    "26254RMFS") to its ISIN. It helps to find the security of a coupon.
+    `ImportResult.coupon_regnumbers` lists the numbers to look up.
     """
-    return _Parser(data, cost_overrides).run()
+    return _Parser(data, cost_overrides, regnumbers).run()

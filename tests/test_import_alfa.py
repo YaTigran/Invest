@@ -35,7 +35,7 @@ FUND = isin("RU000AFND01")
 ETF = isin("IE00TSTETF1")
 BOND_NAME = "Тест БО-01"
 BOND2_NAME = "Погашаемый БО-02"
-FUND_NAME = "БПИФ Тестовый"
+FUND_NAME = "БПИФ Пробный"
 ETF_NAME = "TEST ETF"
 
 
@@ -251,17 +251,19 @@ def test_operations_are_ordered_by_date_then_time():
 def test_buy_includes_accrued_interest_and_fee():
     ops = by_id(parse_alfa_report(sample()))
     assert ops[f"alfa:{ACC}:trade:111"] == Exchange(
-        date(2024, 1, 12), sold=m("50500", "RUB"), bought=m(50, BOND), note=f"Покупка: {BOND_NAME}", fee=m(35, "RUB")
+        date(2024, 1, 12), sold=m("50500", "RUB"), bought=m(50, BOND), note=f"Покупка: {BOND_NAME}",
+        fee=m(35, "RUB"), accrued=m(500, "RUB"),
     )
     for no in ("333", "334"):
         op = ops[f"alfa:{ACC}:trade:{no}"]
-        assert (op.sold, op.bought, op.fee) == (m(1010, "RUB"), m(1, BOND), m("0.7", "RUB"))
+        assert (op.sold, op.bought, op.fee, op.accrued) == (m(1010, "RUB"), m(1, BOND), m("0.7", "RUB"), m(10, "RUB"))
 
 
 def test_sell_receives_price_and_accrued_interest():
     op = by_id(parse_alfa_report(sample()))[f"alfa:{ACC}:trade:555"]
     assert op == Exchange(
-        date(2024, 2, 2), sold=m(10, BOND), bought=m(10300, "RUB"), note=f"Продажа: {BOND_NAME}", fee=m(7, "RUB")
+        date(2024, 2, 2), sold=m(10, BOND), bought=m(10300, "RUB"), note=f"Продажа: {BOND_NAME}",
+        fee=m(7, "RUB"), accrued=m(100, "RUB"),
     )
 
 
@@ -387,7 +389,125 @@ def test_partial_amortization_is_income_with_warning():
                               RUB="100.00")])
     r = parse_alfa_report(data)
     assert [type(item.op) for item in r.operations] == [Income]
-    assert len(r.warnings) == 1
+    assert r.operations[0].op.asset is None
+    # One warning for the amortization, one for the security that is not found.
+    assert len(r.warnings) == 2
+
+
+def test_accrued_only_for_deals_with_accrued_interest():
+    r = parse_alfa_report(sample())
+    deals = {item.external_id: item.op for item in r.operations if isinstance(item.op, Exchange)}
+    assert deals[f"alfa:{ACC}:trade:444"].accrued == m(100, "RUB")
+    redemption = next(op for op in deals.values() if op.note.startswith("Погашение"))
+    assert redemption.accrued is None
+    # A deal without accrued interest.
+    data = report(
+        trades=[trade("777", "10.01.2024 10:00:00", "11.01.2024", ETF, ETF_NAME, "2", "200.00")],
+        cash=[money("2024-01-11", "01:00:00", "Расчеты по сделке 777", f"c {ETF_NAME}", RUB="-200.00")],
+    )
+    (item,) = parse_alfa_report(data).operations
+    assert item.op.accrued is None
+
+
+COUPON_REGNO = "4B02-01-12345-A-001P"
+
+
+def test_coupon_asset_by_issuer_name():
+    r = parse_alfa_report(sample())
+    coupon = next(item.op for item in r.operations if isinstance(item.op, Income))
+    assert coupon.asset == BOND
+    assert COUPON_REGNO in coupon.note
+    assert r.coupon_regnumbers == {COUPON_REGNO, "4B02-02-99999-A-001P"}
+
+
+def test_coupon_asset_by_regnumbers_wins():
+    r = parse_alfa_report(sample(), regnumbers={COUPON_REGNO: BOND2})
+    coupon = next(item.op for item in r.operations if isinstance(item.op, Income))
+    assert coupon.asset == BOND2
+
+
+BOND3 = isin("RU000ATST02")
+BOND3_NAME = "Тест БО-02"
+
+
+def two_bonds_of_one_issuer() -> bytes:
+    trades = TRADES + [
+        trade("888", "10.01.2024 10:00:00", "11.01.2024", BOND3, BOND3_NAME, "3", "3000.00", nkd="30.00"),
+    ]
+    cash = CASH + [
+        money("2024-01-11", "01:00:00", "Расчеты по сделке 888", f"c {BOND3_NAME}", RUB="-2970.00"),
+        money("2024-01-11", "01:00:00", "НКД по сделке", f"c {BOND3_NAME}", RUB="-30.00"),
+    ]
+    return sample(trades=trades, cash=cash)
+
+
+def test_coupon_with_ambiguous_issuer_needs_regnumbers():
+    r = parse_alfa_report(two_bonds_of_one_issuer())
+    coupon = next(item.op for item in r.operations if isinstance(item.op, Income))
+    assert coupon.asset is None
+    assert len(r.warnings) == 1 and "несколько бумаг" in r.warnings[0] and COUPON_REGNO in r.warnings[0]
+
+    r = parse_alfa_report(two_bonds_of_one_issuer(), regnumbers={COUPON_REGNO: BOND3})
+    assert next(item.op for item in r.operations if isinstance(item.op, Income)).asset == BOND3
+    assert r.warnings == []
+
+
+def test_coupon_skips_securities_known_as_other_issues():
+    r = parse_alfa_report(two_bonds_of_one_issuer(), regnumbers={"4B02-02-55555-A-001P": BOND3})
+    assert next(item.op for item in r.operations if isinstance(item.op, Income)).asset == BOND
+    assert r.warnings == []
+
+
+REC = isin("RU000AREC01")
+REC_NAME = "Рекорд БО-01"
+OFZ = isin("SU12345RMFS")
+OFZ_NAME = "ОФЗ 12345"
+
+
+def coupon_row(day, record=None, regno="4B02-05-77777-A-001P", issuer='ПАО "Рекорд"'):
+    tail = f" д.ф.{record}" if record else ""
+    return money(day, "15:00:00", "Перевод", f"погашение купона {regno} (облигации {issuer}){tail}", RUB="50.00")
+
+
+def record_report(*coupons, sell=True) -> bytes:
+    """Buy REC settled on 10.05.2024, sell all settled on 20.05.2024."""
+    trades = [trade("901", "09.05.2024 10:00:00", "10.05.2024", REC, REC_NAME, "5", "5000.00")]
+    cash = [money("2024-05-10", "01:00:00", "Расчеты по сделке 901", f"c {REC_NAME}", RUB="-5000.00")]
+    if sell:
+        trades.append(trade("902", "19.05.2024 10:00:00", "20.05.2024", REC, REC_NAME, "-5", "5100.00"))
+        cash.append(money("2024-05-20", "01:00:00", "Расчеты по сделке 902", f"c {REC_NAME}", RUB="5100.00"))
+    return report(trades=trades, cash=cash + list(coupons))
+
+
+def coupon_asset(data: bytes):
+    r = parse_alfa_report(data)
+    return next(item.op for item in r.operations if isinstance(item.op, Income)).asset, r.warnings
+
+
+def test_coupon_uses_holdings_at_record_date():
+    # Held at the record date, sold before the payment: the coupon is still found.
+    assert coupon_asset(record_report(coupon_row("2024-05-22", "17.05.24"))) == (REC, [])
+    # Bought after the record date: not a candidate.
+    asset, warnings = coupon_asset(record_report(coupon_row("2024-05-13", "08.05.24")))
+    assert asset is None and "нет подходящих бумаг" in warnings[0]
+
+
+def test_coupon_without_record_date_uses_payment_date():
+    assert coupon_asset(record_report(coupon_row("2024-05-15")))[0] == REC
+    # Sold before the payment.
+    asset, warnings = coupon_asset(record_report(coupon_row("2024-05-22")))
+    assert asset is None and len(warnings) == 1
+
+
+def test_ofz_coupon_by_registration_number():
+    data = report(
+        trades=[trade("903", "09.05.2024 10:00:00", "10.05.2024", OFZ, OFZ_NAME, "5", "5000.00")],
+        cash=[
+            money("2024-05-10", "01:00:00", "Расчеты по сделке 903", f"c {OFZ_NAME}", RUB="-5000.00"),
+            coupon_row("2024-05-22", "21.05.24", regno="12345RMFS", issuer="Минфин России"),
+        ],
+    )
+    assert coupon_asset(data) == (OFZ, [])
 
 
 # --- Reconciliation on the real report ------------------------------------------
@@ -414,6 +534,22 @@ def _groups(data: bytes) -> dict[str, D]:
             for p in el.iter():
                 if p.tag.endswith("}p_code6") and p.get("p_code6") == "RUB":
                     result[el.get("oper_group")] = D(p.get("volume6"))
+    return result
+
+
+def _deal_nkd_rows(data: bytes) -> list[D]:
+    """Amounts of 'НКД по сделке' money rows that are not repo."""
+    import xml.etree.ElementTree as ET
+
+    result = []
+    for ot in ET.fromstring(data).iter():
+        if ot.tag.endswith("}oper_type") and ot.get("oper_type") == "НКД по сделке":
+            comment = next(c for c in ot if c.tag.endswith("}comment"))
+            if comment.get("comment", "").startswith("репо"):
+                continue
+            for p in comment.iter():
+                if p.tag.endswith("}p_code") and p.get("volume"):
+                    result.append(abs(D(p.get("volume"))))
     return result
 
 
@@ -448,3 +584,18 @@ def test_real_report_reconciles():
     ids = [item.external_id for item in r.operations]
     assert len(ids) == len(set(ids))
     assert ids == [item.external_id for item in parse_alfa_report(data, REAL_COSTS).operations]
+
+    # Accrued interest: every deal with an 'НКД по сделке' row has it, and the totals match.
+    deals = [op for op in ops if isinstance(op, Exchange) and not op.note.startswith("Погашение")]
+    accrued = sum(op.accrued.amount for op in deals if op.accrued)
+    assert sum(1 for op in deals if op.accrued) == len(_deal_nkd_rows(data))
+    assert accrued == sum(_deal_nkd_rows(data))
+
+    # Without regnumbers every coupon finds its security; one reg. number is one security.
+    coupons = [op for op in ops if isinstance(op, Income)]
+    assert all(op.asset for op in coupons)
+    by_regno = defaultdict(set)
+    for op in coupons:
+        by_regno[op.note.split()[1]].add(op.asset)
+    assert all(len(assets) == 1 for assets in by_regno.values())
+    assert set(by_regno) <= r.coupon_regnumbers

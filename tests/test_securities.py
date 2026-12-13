@@ -35,7 +35,7 @@ def share(day, board, legal=None, close=None, cur="SUR", mp3=None, wap=None):
 # One ISIN: search rows, description fields, boards of the main SECID.
 SECURITIES = {
     OFZ: (
-        [{"secid": "SU26254RMFS1", "shortname": "ОФЗ 26254", "isin": OFZ, "is_traded": 1,
+        [{"secid": "SU26254RMFS1", "shortname": "ОФЗ 26254", "regnumber": "26254RMFS", "isin": OFZ, "is_traded": 1,
           "type": "ofz_bond", "group": "stock_bonds", "primary_boardid": "TQOB"}],
         {"FACEUNIT": "SUR"},
         [("TQOB", "bonds", "stock", 1)],
@@ -130,9 +130,9 @@ class FakeIss:
         if any(path.startswith(p) for p in self.fail):
             raise urllib.error.URLError("down")
         if path == "/securities.json":
-            cols = ["secid", "shortname", "isin", "is_traded", "type", "group", "primary_boardid"]
+            cols = ["secid", "shortname", "regnumber", "isin", "is_traded", "type", "group", "primary_boardid"]
             rows = SECURITIES.get(params["q"], ([], {}, []))[0]
-            return {"securities": table(cols, [[r[c] for c in cols] for r in rows])}
+            return {"securities": table(cols, [[r.get(c) for c in cols] for r in rows])}
         if path.startswith("/securities/"):
             secid = path.removeprefix("/securities/").removesuffix(".json")
             _, fields, boards = next(v for v in SECURITIES.values() if any(r["secid"] == secid for r in v[0]))
@@ -333,6 +333,7 @@ def test_info_saved_to_store_survives_restart_and_outage(iss):
     store = MarketDataStore(":memory:")
     info = provider(store=store).info(GOLD)
     assert info is not None and provider(store=store).info("RU000A10C1S1") is None
+    assert provider().info(OFZ).regnumber == "26254RMFS" and info.regnumber is None
     lookups = iss.count("/securities")
 
     # A restart within a week: no request to MOEX.

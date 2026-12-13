@@ -24,6 +24,7 @@ from invest.fx import CbrRateProvider, convert
 from invest.marketdata import MarketDataStore, import_json_cache
 from invest.money import Currency, Money, is_fiat, is_security, normalize_asset
 from invest.prices import BinancePriceProvider, MarketRates
+from invest.profit import OTHER_EXPENSES, TAX_REFUND, asset_profits
 from invest.returns import ReturnResult, calculate_return
 from invest.securities import MoexPriceProvider
 from invest.storage import AccountRow, NotFound, OperationRow, SecurityRow, Storage, StorageError
@@ -102,11 +103,20 @@ class ExchangeIn(_OpBase, _WithFee):
     account_id: str
     bought_amount: Decimal = Field(gt=0)
     bought_currency: AssetCode
+    # Accrued interest (НКД) inside the fiat side of a bond deal; its currency is that side's.
+    accrued_amount: Decimal | None = Field(default=None, gt=0)
+
+    def accrued(self) -> Money | None:
+        if self.accrued_amount is None:
+            return None
+        fiat = self.currency if is_fiat(self.currency) else self.bought_currency
+        return Money(self.accrued_amount, fiat)
 
 
 class IncomeIn(_OpBase):
     type: Literal["income"]
     account_id: str
+    ref_asset: AssetCode | None = None  # the security (ISIN) that paid it: coupon, dividend
 
 
 class TaxRefundIn(_OpBase):
@@ -167,6 +177,9 @@ def _operation(o: OperationRow) -> dict:
         "cost_amount": _raw(o.cost_amount) if o.cost_amount is not None else None,
         "cost_currency": str(o.cost_currency) if o.cost_currency else None,
         "external_id": o.external_id,
+        "accrued_amount": _raw(o.accrued_amount) if o.accrued_amount is not None else None,
+        "accrued_currency": str(o.accrued_currency) if o.accrued_currency else None,
+        "ref_asset": o.ref_asset,
     }
 
 
@@ -419,10 +432,12 @@ def create_app(
             elif isinstance(body, ExchangeIn):
                 check_prices(body.date, body.currency, body.bought_currency, body.fee_currency)
                 bought = Money(body.bought_amount, body.bought_currency)
-                rows = storage.add_exchange(body.account_id, body.date, money, bought, body.note, body.fee())
+                rows = storage.add_operation(
+                    body.account_id, Exchange(body.date, money, bought, body.note, body.fee(), body.accrued())
+                )
             elif isinstance(body, IncomeIn):
                 check_prices(body.date, body.currency)
-                rows = storage.add_income(body.account_id, body.date, money, body.note)
+                rows = storage.add_operation(body.account_id, Income(body.date, money, body.note, body.ref_asset))
             elif isinstance(body, TaxRefundIn):
                 # Fiat only: the domain rejects crypto, so no price check.
                 rows = storage.add_tax_refund(body.account_id, body.date, money, body.note)
@@ -452,10 +467,12 @@ def create_app(
                     op = Withdrawal(body.date, money, None, body.note, body.fee())
                 elif isinstance(body, ExchangeIn):
                     check_prices(body.date, body.currency, body.bought_currency, body.fee_currency)
-                    op = Exchange(body.date, money, Money(body.bought_amount, body.bought_currency), body.note, body.fee())
+                    op = Exchange(
+                        body.date, money, Money(body.bought_amount, body.bought_currency), body.note, body.fee(), body.accrued()
+                    )
                 elif isinstance(body, IncomeIn):
                     check_prices(body.date, body.currency)
-                    op = Income(body.date, money, body.note)
+                    op = Income(body.date, money, body.note, body.ref_asset)
                 elif isinstance(body, ExpenseIn):
                     check_prices(body.date, body.currency)
                     op = Expense(body.date, money, body.note)
@@ -484,7 +501,9 @@ def create_app(
         names = security_names()
         accounts = []
         total = Money.zero(currency)
-        by_asset: dict[str, tuple[Decimal, Decimal]] = {}  # asset -> (quantity, value)
+        # (asset, account id) -> (quantity, value). Money (fiat) stays per account: cash in hand and
+        # a margin debt at the broker are different money. Securities and crypto are summed over accounts.
+        by_asset: dict[tuple[str, str | None], tuple[Decimal, Decimal]] = {}
         for sub in portfolio.sub_accounts:
             holdings = []
             value = Money.zero(currency)
@@ -492,15 +511,21 @@ def create_app(
                 v = convert(m, currency, on, rates).amount
                 value += Money(v, currency)
                 holdings.append(_position(m.currency, m.amount, v, cb.position(sub.id, m.currency), currency, names))
-                q, tv = by_asset.get(m.currency, (Decimal(0), Decimal(0)))
-                by_asset[m.currency] = (q + m.amount, tv + v)
+                key = (m.currency, sub.id if is_fiat(m.currency) else None)
+                q, tv = by_asset.get(key, (Decimal(0), Decimal(0)))
+                by_asset[key] = (q + m.amount, tv + v)
             total += value
             accounts.append(
                 {"id": sub.id, "name": sub.name, "kind": sub.kind.value, "value": _s(value.amount), "holdings": holdings}
             )
+        account_names = {s_.id: s_.name for s_ in portfolio.sub_accounts}
         positions = [
-            _position(asset, q, v, cb.total(asset), currency, names)
-            for asset, (q, v) in sorted(by_asset.items(), key=lambda kv: -kv[1][1])
+            {
+                **_position(asset, q, v, cb.position(acc, asset) if acc else cb.total(asset), currency, names),
+                "account_id": acc,
+                "account_name": account_names[acc] if acc else None,
+            }
+            for (asset, acc), (q, v) in sorted(by_asset.items(), key=lambda kv: -kv[1][1])
         ]
         return {
             "currency": currency.value,
@@ -532,6 +557,53 @@ def create_app(
                 {"id": s.id, "name": s.name, "kind": s.kind.value, **all_currencies(s)} for s in portfolio.sub_accounts
             ],
         }
+
+    @app.get("/api/profit")
+    def profit(currency: Currency = Currency.RUB, on: date | None = None) -> dict:
+        """Profit by asset over the whole time of holding (see invest.profit)."""
+        on = on or date.today()
+        holdings: dict[str, Decimal] = {}
+        for sub in storage.load_portfolio().sub_accounts:
+            for m in sub.holdings(on):
+                holdings[m.currency] = holdings.get(m.currency, Decimal(0)) + m.amount
+        items = asset_profits(storage.ordered_operations(), holdings, currency, rates, on)
+        known = {sec.isin: sec for sec in storage.list_securities()}
+
+        def row(x) -> dict:
+            sec = known.get(x.asset)
+            special = {TAX_REFUND: ("Возвраты налога", "tax_refund"), OTHER_EXPENSES: ("Прочие расходы", "expense")}
+            if x.asset in special:
+                name, kind = special[x.asset]
+                status = kind
+            else:
+                name, kind = (sec.name, sec.kind) if sec else (None, None)
+                status = "open" if x.is_open else "closed"
+            return {
+                "asset": x.asset,
+                "name": name,
+                "kind": kind,
+                "status": status,
+                "quantity": _raw(x.quantity),
+                "first_date": x.first_date.isoformat() if x.first_date else None,
+                "last_date": x.last_date.isoformat() if x.last_date else None,
+                "accounts": sorted(x.accounts),
+                "invested": _s(x.invested),
+                "proceeds": _s(x.proceeds),
+                "payments": _s(x.payments),
+                "accrued_paid": _s(x.accrued_paid),
+                "accrued_received": _s(x.accrued_received),
+                "payments_net": _s(x.payments_net),
+                "fees": _s(x.fees),
+                "expenses": _s(x.expenses),
+                "value": _s(x.value),
+                "price_result": _s(x.price_result),
+                "result": _s(x.result),
+                "rate": str(x.rate.quantize(Decimal("0.000001"))) if x.rate is not None else None,
+            }
+
+        fields = ("invested", "proceeds", "payments", "payments_net", "fees", "expenses", "value", "price_result", "result")
+        totals = {f: _s(sum((getattr(x, f) for x in items), Decimal(0))) for f in fields}
+        return {"currency": currency.value, "on": on.isoformat(), "assets": [row(x) for x in items], "totals": totals}
 
     @app.get("/api/history")
     def history(currency: Currency, start: date, end: date, points: int = Query(60, ge=2, le=500)) -> list[dict]:
@@ -639,6 +711,21 @@ def create_app(
             result = parse_alfa_report(data)
         except ValueError as e:
             raise HTTPException(422, f"Не удалось прочитать отчёт: {e}") from e
+        # Coupons name the issue by its registration number. Ask MOEX (cached) for the reg. numbers
+        # of the securities in the report and parse again, so each coupon finds its ISIN exactly.
+        # Without MOEX the parser still matches by the issuer name.
+        regnumbers: dict[str, str] = {}
+        info = getattr(rates.securities, "info", None)
+        if info is not None and result.coupon_regnumbers:
+            for sec in result.securities:
+                try:
+                    found = info(sec.isin)
+                except (LookupError, URLError, TimeoutError, ConnectionError):
+                    continue
+                if found is not None and found.regnumber:
+                    regnumbers[found.regnumber] = sec.isin
+            if regnumbers:
+                result = parse_alfa_report(data, regnumbers=regnumbers)
         try:
             storage.save_securities([SecurityRow(s_.isin, s_.name, s_.kind) for s_ in result.securities])
             stats = storage.import_operations(account_id, [(i.external_id, i.op) for i in result.operations])
@@ -656,6 +743,7 @@ def create_app(
         return {
             "added": stats.added,
             "skipped": stats.skipped,
+            "enriched": stats.enriched,
             "securities": len(result.securities),
             "period": [d.isoformat() for d in result.period] if result.period else None,
             "warnings": result.warnings,

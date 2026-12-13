@@ -51,6 +51,7 @@ class SecurityInfo:
     board: str  # primary board of the first SECID
     face_unit: str | None  # bonds: currency of the face value (RUB, USD, EUR, CNY, ...)
     traded: bool = False  # True if the first SECID is traded now
+    regnumber: str | None = None  # state registration number of the issue (for example, 26254RMFS)
 
 
 class SecurityPriceProvider(Protocol):
@@ -163,7 +164,10 @@ class MoexPriceProvider:
                 self._infos[isin] = None
                 return None
             saved = self._store.read_doc("moex-info", isin) if self._store is not None else None
-            if saved is not None and (self._today() - saved[1]).days < self.INFO_MAX_AGE_DAYS:
+            # Data saved by an older version has no reg. number: ask MOEX again.
+            fresh = saved is not None and (self._today() - saved[1]).days < self.INFO_MAX_AGE_DAYS
+            fresh = fresh and (not saved[0].get("info") or "regnumber" in saved[0]["info"])
+            if fresh:
                 info = self._info_from_doc(isin, saved[0])
             else:
                 try:
@@ -199,7 +203,7 @@ class MoexPriceProvider:
         data = self._get(
             "/securities.json",
             q=isin,
-            **{"iss.meta": "off", "securities.columns": "secid,shortname,isin,is_traded,type,group,primary_boardid"},
+            **{"iss.meta": "off", "securities.columns": "secid,shortname,regnumber,isin,is_traded,type,group,primary_boardid"},
         )
         block = data["securities"]
         rows = [dict(zip(block["columns"], r)) for r in block["data"]]
@@ -247,6 +251,7 @@ class MoexPriceProvider:
             board=main["primary_boardid"],
             face_unit=_rub(fields.get("FACEUNIT")) if market == "bonds" else None,
             traded=bool(main.get("is_traded")),
+            regnumber=next((r.get("regnumber") for r in rows if r.get("regnumber")), None),
         )
 
     # --- internals: history ---

@@ -16,7 +16,7 @@ interface Props {
   range: { start: string; end: string };
 }
 
-function Tile({
+export function Tile({
   label,
   icon,
   children,

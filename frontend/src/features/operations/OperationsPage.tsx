@@ -151,29 +151,31 @@ export function OperationsPage({ filter, setFilter }: Props) {
             }
           />
         ) : (
-          <table className="w-full text-[13px]">
-            <thead className="border-b border-line bg-surface-2/50 text-xs text-muted">
-              <tr>
-                <th className="w-32 py-2.5 pl-6 pr-4 text-left font-medium">Дата</th>
-                <th className="w-40 px-4 py-2.5 text-left font-medium">Тип</th>
-                <th className="px-4 py-2.5 text-left font-medium">Счёт</th>
-                <th className="px-4 py-2.5 text-right font-medium">Сумма</th>
-                <th className="px-4 py-2.5 text-left font-medium">Комментарий</th>
-                <th className="w-24 py-2.5 pr-4" />
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <OperationRow
-                  key={r.kind === 'single' ? r.op.id : `t${r.id}`}
-                  row={r}
-                  securities={securities}
-                  onEdit={() => openEditOperation(r)}
-                  onDelete={() => setDeleting(r)}
-                />
-              ))}
-            </tbody>
-          </table>
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px]">
+              <thead className="border-b border-line bg-surface-2/50 text-xs text-muted">
+                <tr>
+                  <th className="w-32 py-2.5 pl-6 pr-4 text-left font-medium">Дата</th>
+                  <th className="w-40 px-4 py-2.5 text-left font-medium">Тип</th>
+                  <th className="px-4 py-2.5 text-left font-medium">Счёт</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Сумма</th>
+                  <th className="px-4 py-2.5 text-left font-medium">Комментарий</th>
+                  <th className="w-24 py-2.5 pr-4" />
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <OperationRow
+                    key={r.kind === 'single' ? r.op.id : `t${r.id}`}
+                    row={r}
+                    securities={securities}
+                    onEdit={() => openEditOperation(r)}
+                    onDelete={() => setDeleting(r)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
@@ -201,6 +203,23 @@ export function OperationsPage({ filter, setFilter }: Props) {
 function Fee({ op }: { op: Operation }) {
   if (!op.fee_amount || !op.fee_currency) return null;
   return <span className="num mt-0.5 text-xs text-subtle">комиссия {assetAmount(op.fee_amount, op.fee_currency)}</span>;
+}
+
+/** Exchange: accrued interest (НКД) inside the fiat side. */
+function Accrued({ op }: { op: Operation }) {
+  if (!op.accrued_amount || !op.accrued_currency) return null;
+  return <span className="num mt-0.5 text-xs text-subtle">в т.ч. НКД {assetAmount(op.accrued_amount, op.accrued_currency)}</span>;
+}
+
+/** Income: the security that paid it (coupon, dividend). */
+function RefAsset({ op, securities }: { op: Operation; securities: Map<string, Security> }) {
+  if (!op.ref_asset) return null;
+  const name = securities.get(op.ref_asset)?.name;
+  return (
+    <span className="mt-0.5 max-w-[240px] truncate text-xs text-subtle" title={`${name ? `${name} · ` : ''}${op.ref_asset}`}>
+      за {assetName(op.ref_asset, name)}
+    </span>
+  );
 }
 
 function Cost({ op }: { op: Operation }) {
@@ -269,6 +288,7 @@ function OperationRow({
       sum = (
         <div className="flex flex-col items-end">
           <span className="num font-medium text-up">+{amt}</span>
+          <RefAsset op={op} securities={securities} />
           <Cost op={op} />
         </div>
       );
@@ -296,6 +316,7 @@ function OperationRow({
             </span>
           </span>
           {rate && <span className="num mt-0.5 text-xs text-subtle">{rate}</span>}
+          <Accrued op={op} />
           <Fee op={op} />
         </div>
       );
@@ -310,8 +331,11 @@ function OperationRow({
       </td>
       <td className="px-4 py-3 font-medium">{account}</td>
       <td className="whitespace-nowrap px-4 py-3 text-right">{sum}</td>
-      <td className="max-w-[240px] truncate px-4 py-3 text-muted" title={note || undefined}>
-        {note || <span className="text-subtle">—</span>}
+      <td className="px-4 py-3 text-muted">
+        {/* max-width на <td> браузер игнорирует — ограничиваем ширину блоком внутри ячейки */}
+        <div className="max-w-[240px] truncate" title={note || undefined}>
+          {note || <span className="text-subtle">—</span>}
+        </div>
       </td>
       <td className="whitespace-nowrap py-3 pr-4 text-right">
         <Button

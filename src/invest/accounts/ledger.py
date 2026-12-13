@@ -56,6 +56,10 @@ class Exchange:
 
     This is not a flow. The difference between the deal price and the market price
     becomes profit or loss. `fee` is an expense.
+
+    `accrued` is the accrued interest of a bond (НКД) inside the fiat side of the deal:
+    paid on a buy (a part of `sold`), received on a sell (a part of `bought`). It does not
+    change balances; the profit report uses it to show net coupons.
     """
 
     date: date
@@ -63,15 +67,22 @@ class Exchange:
     bought: Money
     note: str = ""
     fee: Money | None = None
+    accrued: Money | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Income:
-    """Income inside the account: staking, Earn, interest, airdrop. Not a flow: it is profit."""
+    """Income inside the account: staking, Earn, interest, airdrop, coupons, dividends.
+    Not a flow: it is profit.
+
+    `asset` is the security (ISIN) that paid it (a coupon or a dividend), if known.
+    It does not change balances; the profit report uses it.
+    """
 
     date: date
     amount: Money
     note: str = ""
+    asset: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,11 +146,13 @@ class LedgerAccount(SubAccount):
     def withdraw(self, on: date, amount: Money, destination: str | None = None, note: str = "", fee: Money | None = None):
         return self.add(Withdrawal(on, amount, destination, note, fee))
 
-    def exchange(self, on: date, sold: Money, bought: Money, note: str = "", fee: Money | None = None):
-        return self.add(Exchange(on, sold, bought, note, fee))
+    def exchange(
+        self, on: date, sold: Money, bought: Money, note: str = "", fee: Money | None = None, accrued: Money | None = None
+    ):
+        return self.add(Exchange(on, sold, bought, note, fee, accrued))
 
-    def income(self, on: date, amount: Money, note: str = ""):
-        return self.add(Income(on, amount, note))
+    def income(self, on: date, amount: Money, note: str = "", asset: str | None = None):
+        return self.add(Income(on, amount, note, asset))
 
     def tax_refund(self, on: date, amount: Money, note: str = ""):
         return self.add(TaxRefund(on, amount, note))
@@ -187,6 +200,14 @@ class LedgerAccount(SubAccount):
             raise ValueError(f"Tax refund must be in fiat: {op.amount.currency}")
         if getattr(op, "fee", None) is not None and not self.allow_fees:
             raise ValueError(f"Fees are not allowed for {self.kind}: {op}")
+        if isinstance(op, Exchange) and op.accrued is not None:
+            security, fiat = (op.bought, op.sold) if is_security(op.bought.currency) else (op.sold, op.bought)
+            if not is_security(security.currency) or not is_fiat(fiat.currency):
+                raise ValueError(f"Accrued interest needs a deal of a security for fiat: {op}")
+            if op.accrued.currency != fiat.currency or not (0 < op.accrued.amount <= fiat.amount):
+                raise ValueError(f"Accrued interest must be a part of the fiat side: {op}")
+        if isinstance(op, Income) and op.asset is not None and not is_security(op.asset):
+            raise ValueError(f"Income source must be a security (ISIN): {op.asset}")
         if isinstance(op, Deposit) and op.cost is not None:
             if not is_fiat(op.cost.currency) or op.cost.amount < 0:
                 raise ValueError(f"Deposit cost must be fiat and not negative: {op.cost}")

@@ -56,6 +56,11 @@ export interface Operation {
   cost_currency: Currency | null;
   /** Set for imported operations (e.g. "alfa:1234567-000:trade:123"). */
   external_id: string | null;
+  /** Only exchange: accrued interest (НКД) inside the fiat side of a bond deal. */
+  accrued_amount: string | null;
+  accrued_currency: Currency | null;
+  /** Only income: the security (ISIN) that paid it (coupon, dividend). */
+  ref_asset: Asset | null;
 }
 
 export interface Money {
@@ -70,12 +75,23 @@ export interface Money {
 export interface Position extends Money {
   /** Security name for an ISIN, else null. */
   name: string | null;
+  /**
+   * Portfolio positions only: fiat is one row per (currency, account), so cash in hand and
+   * a margin debt at the broker are not summed. Null (or absent) for securities and crypto.
+   */
+  account_id?: string | null;
+  account_name?: string | null;
   value: string;
   avg_price: string | null;
   cost: string;
   pnl: string;
   pnl_rate: string | null;
 }
+/** Unique key of a portfolio position: the asset, plus the account for fiat. */
+export function positionKey(p: Pick<Position, 'currency' | 'account_id'>): string {
+  return p.account_id ? `${p.currency}@${p.account_id}` : p.currency;
+}
+
 /** Old name, kept for readability in components. */
 export type Holding = Position;
 
@@ -201,6 +217,68 @@ export interface CbrHistory {
   points: { date: string; rates: Record<string, string> }[];
 }
 
+/** Asset code of the extra `/api/profit` row with all tax refunds. */
+export const TAX_REFUND_ROW = 'TAX_REFUND';
+/** Asset code of the extra `/api/profit` row with expenses outside deals (margin interest, money given away). */
+export const OTHER_EXPENSES_ROW = 'OTHER_EXPENSES';
+
+/**
+ * Profit of one non-fiat asset over the whole time of holding (`GET /api/profit`). Amounts in the report currency.
+ * One extra row (asset "TAX_REFUND", status "tax_refund") holds all tax refunds as payments; it is in the totals.
+ */
+export interface AssetProfit {
+  asset: Asset;
+  /** Securities and the tax row only. */
+  name: string | null;
+  kind: SecurityKind | 'tax_refund' | 'expense' | null;
+  /** open: quantity != 0 on `on`; tax_refund: the tax refunds row; expense: the other expenses row. */
+  status: 'open' | 'closed' | 'tax_refund' | 'expense';
+  quantity: string;
+  first_date: string | null;
+  last_date: string | null;
+  accounts: string[];
+  /** Paid for buys incl. accrued interest; deposits from outside at cost (else market value). */
+  invested: string;
+  /** Received from sells and redemptions incl. accrued interest; withdrawals at market value. */
+  proceeds: string;
+  /** Coupons and dividends (income with ref_asset). */
+  payments: string;
+  accrued_paid: string;
+  accrued_received: string;
+  /** payments - accrued_paid + accrued_received. */
+  payments_net: string;
+  fees: string;
+  /** Only the OTHER_EXPENSES row: expenses outside deals; the result is minus them. */
+  expenses: string;
+  /** Market value now; 0 for closed. */
+  value: string;
+  /** result - payments_net. */
+  price_result: string;
+  /** proceeds + payments + value - invested - fees - expenses. */
+  result: string;
+  /** result / (invested + fees), for the whole time (not per year). */
+  rate: string | null;
+}
+
+export interface ProfitTotals {
+  invested: string;
+  proceeds: string;
+  payments: string;
+  payments_net: string;
+  fees: string;
+  expenses: string;
+  value: string;
+  price_result: string;
+  result: string;
+}
+
+export interface Profit {
+  currency: Currency;
+  on: string;
+  assets: AssetProfit[];
+  totals: ProfitTotals;
+}
+
 export interface Meta {
   first_operation_date: string | null;
   today: string;
@@ -221,8 +299,8 @@ interface Fee {
 export type NewOperation =
   | ({ type: 'deposit'; account_id: string; cost_amount?: string; cost_currency?: Currency } & OpBase)
   | ({ type: 'withdrawal'; account_id: string } & OpBase & Fee)
-  | ({ type: 'exchange'; account_id: string; bought_amount: string; bought_currency: Asset } & OpBase & Fee)
-  | ({ type: 'income'; account_id: string } & OpBase)
+  | ({ type: 'exchange'; account_id: string; bought_amount: string; bought_currency: Asset; accrued_amount?: string } & OpBase & Fee)
+  | ({ type: 'income'; account_id: string; ref_asset?: Asset } & OpBase)
   | ({ type: 'tax_refund'; account_id: string } & OpBase)
   | ({ type: 'expense'; account_id: string } & OpBase)
   | ({ type: 'transfer'; from_account: string; to_account: string } & OpBase);
