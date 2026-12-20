@@ -28,13 +28,18 @@ def deal_prices(operations: Iterable[tuple[str, Operation]], fx: RateProvider) -
         rub = money.amount * fx.rate(Currency(money.currency), on)
         by_isin.setdefault(isin, {})[on] = rub / quantity
 
+    def clean(money: Money, accrued: Money | None) -> Money:
+        if accrued is not None and accrued.currency == money.currency:
+            return money - accrued
+        return money
+
     for _, op in operations:
         if isinstance(op, Exchange):
             # The fee is not a part of the price.
             if is_security(op.bought.currency) and is_fiat(op.sold.currency):
-                add(op.bought.currency, op.date, op.sold, op.bought.amount)
+                add(op.bought.currency, op.date, clean(op.sold, op.accrued), op.bought.amount)
             elif is_security(op.sold.currency) and is_fiat(op.bought.currency):
-                add(op.sold.currency, op.date, op.bought, op.sold.amount)
+                add(op.sold.currency, op.date, clean(op.bought, op.accrued), op.sold.amount)
         elif isinstance(op, Deposit) and op.cost is not None and is_security(op.amount.currency):
             add(op.amount.currency, op.date, op.cost, op.amount.amount)
     return {isin: sorted(days.items()) for isin, days in by_isin.items()}

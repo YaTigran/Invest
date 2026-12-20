@@ -136,7 +136,13 @@ class CostBasis:
             if op.fee is not None:
                 self._take(account_id, op.fee)
         elif isinstance(op, Exchange):
-            paid = self._market(op.sold, op.date)
+            # The broker's cash side includes accrued interest, but the bond's
+            # purchase price/cost basis is the clean consideration. Accrued is
+            # reported separately in P&L.
+            consideration = op.sold
+            if op.accrued is not None and op.accrued.currency == consideration.currency:
+                consideration = consideration - op.accrued
+            paid = self._market(consideration, op.date)
             self._take(account_id, op.sold)
             bought = op.bought
             if op.fee is not None:

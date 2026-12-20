@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable, Protocol
 
@@ -52,7 +52,7 @@ class BinancePriceProvider:
 
     - Past dates: daily close (candle 00:00-24:00 UTC). One request per asset per year.
       Caching and the fallback for outages: see `YearSeriesCache`.
-    - Today and later: live price, cached for `live_ttl` seconds (default 60).
+    - Today and later: the last completed daily close.
     """
 
     BASE = "https://api.binance.com/api/v3"
@@ -78,8 +78,10 @@ class BinancePriceProvider:
     def price_usd(self, asset: Asset, on: date) -> Decimal:
         if asset in USD_PEGGED:
             return Decimal(1)
+        # Analytics use the last completed daily close. The current day's candle
+        # is still moving, so today's value means yesterday's close.
         if on >= self._today():
-            return self.live(asset).price_usd
+            on = self._today() - timedelta(days=1)
         value = self._cache.last_on_or_before(asset, on)
         if value is None and on.month == 1:
             value = self._cache.last_on_or_before(asset, date(on.year - 1, 12, 31))
@@ -110,9 +112,9 @@ class BinancePriceProvider:
             return price
 
     def check(self, asset: Asset) -> Decimal | None:
-        """Live USD price, or None if Binance has no `<asset>USDT` pair."""
+        """Daily-close USD price, or None if Binance has no `<asset>USDT` pair."""
         try:
-            return self.live(asset).price_usd
+            return self.price_usd(asset, self._today())
         except UnknownAsset:
             return None
 

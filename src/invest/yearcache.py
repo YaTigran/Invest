@@ -23,10 +23,10 @@ class YearSeriesCache:
     """Loads a series for one (symbol, year) with `fetch` and keeps it in memory
     and in the market data database (`store`, optional).
 
-    - Past years: memory, then the database (if the year is complete), then `fetch`.
-      A past year does not change, so it is downloaded only once.
-    - The current year: downloaded again once per day. If the database already has it
-      from today (for example, after a restart), it is not downloaded.
+    - Any year: memory, then the database, then `fetch`.
+      Once a year has been saved locally, it is never downloaded again automatically.
+      This keeps analytics reproducible and avoids repeated requests for a partially
+      completed current year; callers should request a refresh explicitly if needed.
     - If `fetch` fails with a network error, the last saved data is used
       (memory or the database). So a short outage of the source does not break the
       app; the values can be one or more days old.
@@ -56,9 +56,9 @@ class YearSeriesCache:
         today = self._today()
         with self._lock:
             cached = self._memory.get((symbol, year))
-            if cached and (year < today.year or cached[2] == today):
+            if cached:
                 return cached[0], cached[1]
-            data = self._from_store_if_fresh(symbol, year, today)
+            data = self._from_store(symbol, year)
             if data is None:
                 try:
                     data = self._fetch(symbol, year)
@@ -75,16 +75,13 @@ class YearSeriesCache:
             self._memory[(symbol, year)] = result
             return result[0], result[1]
 
-    def _from_store_if_fresh(self, symbol: str, year: int, today: date) -> Series | None:
+    def _from_store(self, symbol: str, year: int) -> Series | None:
         if self._store is None:
             return None
         info = self._store.year_info(self._source, symbol, year)
         if info is None:
             return None
-        complete, loaded_on = info
-        if complete or (year >= today.year and loaded_on == today):
-            return self._store.read_year(self._source, symbol, year)
-        return None
+        return self._store.read_year(self._source, symbol, year)
 
     def _stale(self, symbol: str, year: int, cached) -> Series | None:
         if cached:

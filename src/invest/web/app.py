@@ -238,10 +238,11 @@ def _spread_dates(start: date, end: date, points: int) -> list[date]:
 
 
 class PriceWarmer:
-    """Background thread: keeps today's CBR rates and live crypto prices fresh.
+    """Background thread: keeps today's CBR rates available in the local cache.
 
     Runs at start and then every `interval` seconds, so API requests read warm caches
-    and do not wait for cbr.ru / Binance.
+    and do not wait for cbr.ru. Security and crypto prices are loaded lazily when an
+    analytics request actually needs their closing data.
     """
 
     def __init__(self, storage: Storage, rates: MarketRates, interval: float = 60.0):
@@ -249,7 +250,6 @@ class PriceWarmer:
         self._rates = rates
         self._interval = interval
         self._stop = threading.Event()
-        self._history_loaded = False
         self._thread = threading.Thread(target=self._run, name="price-warmer", daemon=True)
 
     def start(self) -> None:
@@ -263,30 +263,6 @@ class PriceWarmer:
         fiat = self._rates.fiat
         for code in getattr(fiat, "CURRENCIES", (Currency.USD, Currency.EUR)):
             fiat.rate(code, today)
-        if not self._history_loaded and hasattr(fiat, "records"):
-            # Once per start: CBR history for the «Курсы валют» tab (5 years). Past years are
-            # downloaded only the first time; then they come from market.db.
-            for code in fiat.CURRENCIES:
-                fiat.records(code, date(today.year - 5, 1, 1), today)
-            self._history_loaded = True
-        assets = {
-            m.currency
-            for sub in self._storage.load_portfolio().sub_accounts
-            for m in sub.holdings(today)
-            if not is_fiat(m.currency)
-        }
-        for asset in sorted(assets):
-            try:
-                if is_security(asset):
-                    # Live price and the daily values of the current year (for charts).
-                    self._rates.rate(asset, today)
-                    self._rates.rate(asset, today - timedelta(days=1))
-                else:
-                    self._rates.crypto.live(asset)
-                    # Daily closes of the current year (for charts); loaded once per day.
-                    self._rates.crypto.price_usd(asset, today - timedelta(days=1))
-            except LookupError as e:  # one asset without a price must not stop the others
-                log.warning("price warmer: %s: %s", asset, e)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -635,17 +611,17 @@ def create_app(
         usd_rate = convert(Money(1, Currency.USD), currency, today, rates.fiat).amount
         cb = build_cost_basis(storage.ordered_operations(), today, rates)
         assets = []
-        oldest: datetime | None = None
         for asset in sorted(quantities):
-            live = rates.crypto.live(asset)
-            oldest = live.fetched_at if oldest is None else min(oldest, live.fetched_at)
-            price = live.price_usd * usd_rate
+            close_usd = rates.crypto.price_usd(asset, today)
+            previous_close = rates.crypto.price_usd(asset, today - timedelta(days=1))
+            price = close_usd * usd_rate
+            change_24h = (close_usd / previous_close - 1) if previous_close else None
             assets.append(
                 {
                     "asset": asset,
                     "price": _s(price),
-                    "price_usd": _raw(live.price_usd),
-                    "change_24h": str(live.change_24h.quantize(Decimal("0.0001"))) if live.change_24h is not None else None,
+                    "price_usd": _raw(close_usd),
+                    "change_24h": str(change_24h.quantize(Decimal("0.0001"))) if change_24h is not None else None,
                     **{
                         k: v
                         for k, v in _position(asset, quantities[asset], price * quantities[asset], cb.total(asset), currency).items()
@@ -655,7 +631,7 @@ def create_app(
                     "value": _s(price * quantities[asset]),
                 }
             )
-        updated = oldest or datetime.now(timezone.utc)
+        updated = datetime.now(timezone.utc)
         return {"currency": currency.value, "updated_at": updated.isoformat(), "assets": assets}
 
     @app.get("/api/prices/check")

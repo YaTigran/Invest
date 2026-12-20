@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Protocol
@@ -97,8 +97,7 @@ class MoexPriceProvider:
       between boards (GOLD: TQTF until 2026-06-19, then TQBR).
     - Weekends, holidays, a delisted or frozen security: the last earlier value.
       We look back up to `MAX_YEARS_BACK` years.
-    - Today and later: live price, cached for `live_ttl` seconds. If MOEX is not
-      available or there is no live price, the last history value.
+    - Today and later: the last completed daily close.
 
     TLS: iss.moex.com has a certificate from "Russian Trusted Root CA". This root
     is not in the usual CA bundles (Python, Homebrew OpenSSL). Give its PEM file in
@@ -139,12 +138,10 @@ class MoexPriceProvider:
 
     def price_rub(self, isin: str, on: date) -> Decimal:
         info = self._require(isin)
-        today = self._today()
-        if on >= today:
-            value = self._live_value(info)
-            if value is not None:
-                return value
-            on = today
+        # Analytics use the last completed daily close. A live intraday quote is
+        # deliberately excluded so all reports use one consistent price basis.
+        if on >= self._today():
+            on = self._today() - timedelta(days=1)
         return self._last_known(info, on)
 
     # Data about a security changes rarely (board, name): ask MOEX again after this many days.

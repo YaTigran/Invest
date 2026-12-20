@@ -3,13 +3,14 @@
 The result of an asset is computed from money that went in and out for it, each amount
 converted to the report currency at the rate of its own date:
 
-    result = proceeds + payments + value - invested - fees
+    result = proceeds + payments + value + accrued_received - invested - accrued_paid - fees
 
-- invested: money paid for buys (with the accrued interest paid), and deposits of the
+- invested: clean money paid for buys, and deposits of the
   asset from outside the portfolio (at their purchase price, else at the market value);
-- proceeds: money received from sells and redemptions (with the accrued interest received),
+- proceeds: clean money received from sells and redemptions,
   and withdrawals of the asset out of the portfolio (at the market value);
 - payments: coupons and dividends (income with `asset` set);
+- accrued interest: paid and received on deals, tracked separately from invested/proceeds;
 - fees: fees of the deals in fiat;
 - value: the market value of what is held now (bonds: with the current accrued interest).
 
@@ -73,7 +74,16 @@ class AssetProfit:
 
     @property
     def result(self) -> Decimal:
-        return self.proceeds + self.payments + self.value - self.invested - self.fees - self.expenses
+        return (
+            self.proceeds
+            + self.payments
+            + self.value
+            + self.accrued_received
+            - self.invested
+            - self.accrued_paid
+            - self.fees
+            - self.expenses
+        )
 
     @property
     def price_result(self) -> Decimal:
@@ -121,12 +131,14 @@ def asset_profits(
                 continue
             if is_fiat(sold.currency):  # buy
                 item = p(bought.currency, account, op.date, acquired=True)
-                item.invested += conv(sold, op.date)
+                consideration = sold - op.accrued if op.accrued is not None else sold
+                item.invested += conv(consideration, op.date)
                 if op.accrued is not None:
                     item.accrued_paid += conv(op.accrued, op.date)
             elif is_fiat(bought.currency):  # sell or redemption
                 item = p(sold.currency, account, op.date)
-                item.proceeds += conv(bought, op.date)
+                consideration = bought - op.accrued if op.accrued is not None else bought
+                item.proceeds += conv(consideration, op.date)
                 if op.accrued is not None:
                     item.accrued_received += conv(op.accrued, op.date)
             else:  # crypto for crypto: at the market value of the sold asset
