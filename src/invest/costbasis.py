@@ -190,6 +190,26 @@ def build_cost_basis(
 ) -> CostBasis:
     """Cost basis at the end of day `on`. `operations` must be in time order
     (for one transfer, the withdrawal before the deposit)."""
+    operations = list(operations)
+    prefetch = getattr(rates, "prefetch", None)
+    if prefetch is not None:
+        requests: set[tuple[Asset, date]] = set()
+        for _, op in operations:
+            if op.date > on:
+                continue
+            if isinstance(op, Deposit):
+                monies = [op.cost if op.cost is not None else op.amount]
+            elif isinstance(op, Exchange):
+                monies = [op.sold] + ([op.fee] if op.fee is not None else [])
+            elif isinstance(op, (Income, TaxRefund)):
+                monies = [op.amount]
+            else:
+                monies = []
+            for money in monies:
+                requests.add((money.currency, op.date))
+                requests.update((currency, op.date) for currency in REPORT_CURRENCIES)
+        prefetch(list(requests))
+
     cb = CostBasis(rates)
     for account_id, op in operations:
         if op.date > on:

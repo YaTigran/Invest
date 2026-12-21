@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
 import time
@@ -68,7 +69,7 @@ class BinancePriceProvider:
         self._live_ttl = live_ttl
         self._timeout = timeout
         self._today = today
-        self._cache = YearSeriesCache(self._fetch_year, store, "binance", today)
+        self._cache = YearSeriesCache(self._fetch_year, store, "binance", today, self._fetch_range)
         self._live: dict[Asset, tuple[float, LivePrice]] = {}
         self._unknown: set[Asset] = set()
         self._lock = threading.RLock()
@@ -118,6 +119,12 @@ class BinancePriceProvider:
         except UnknownAsset:
             return None
 
+    def refresh(self, asset: Asset, year: int) -> int:
+        return len(self._cache.refresh(asset, year))
+
+    def refresh_range(self, asset: Asset, start: date, end: date) -> int:
+        return self._cache.refresh_range(asset, start, end)
+
     # --- internals ---
 
     def _pair(self, asset: Asset) -> str:
@@ -126,8 +133,11 @@ class BinancePriceProvider:
         return f"{asset}USDT"
 
     def _fetch_year(self, asset: Asset, year: int) -> dict[date, Decimal]:
-        start = datetime(year, 1, 1, tzinfo=timezone.utc)
-        end = datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+        return self._fetch_range(asset, date(year, 1, 1), date(year, 12, 31))
+
+    def _fetch_range(self, asset: Asset, start_date: date, end_date: date) -> dict[date, Decimal]:
+        start = datetime(start_date.year, start_date.month, start_date.day, tzinfo=timezone.utc)
+        end = datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59, tzinfo=timezone.utc)
         rows = self._get(
             "/klines",
             symbol=self._pair(asset),
@@ -192,6 +202,13 @@ class MarketRates:
                 raise LookupError(f"Нет источника цен ценных бумаг для {currency}")
             return self.securities.price_rub(currency, on)
         return self.crypto.price_usd(currency, on) * self.fiat.rate(Currency.USD, on)
+
+    def prefetch(self, requests: list[tuple[Asset, date]], workers: int = 6) -> None:
+        """Fetch independent rate points concurrently; caches deduplicate the work."""
+        if not requests:
+            return
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="market-prefetch") as pool:
+            list(pool.map(lambda item: self.rate(item[0], item[1]), requests))
 
 
 class StaticCryptoPrices:

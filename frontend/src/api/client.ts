@@ -6,6 +6,7 @@ import type {
   HistoryPoint,
   ImportResult,
   Kind,
+  MarketDataRefresh,
   Meta,
   NewOperation,
   Operation,
@@ -126,6 +127,8 @@ export const api = {
     call<Profit>('GET', `/profit${qs({ currency, on })}`, undefined, signal),
 
   prices: (currency: Currency, signal?: AbortSignal) => call<Prices>('GET', `/prices${qs({ currency })}`, undefined, signal),
+  refreshMarketData: (start: string, end: string, signal?: AbortSignal) =>
+    call<MarketDataRefresh>('POST', `/marketdata/refresh${qs({ start, end })}`, undefined, signal),
   checkAsset: (asset: string, signal?: AbortSignal) =>
     call<PriceCheck>('GET', `/prices/check${qs({ asset })}`, undefined, signal),
 

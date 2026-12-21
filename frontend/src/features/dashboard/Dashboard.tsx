@@ -1,13 +1,15 @@
 import { useCallback, useMemo, useState } from 'react';
-import { Plus, Sparkles, WalletCards } from 'lucide-react';
+import { Plus, RefreshCw, Sparkles, WalletCards } from 'lucide-react';
 import { api } from '../../api/client';
 import { positionKey } from '../../api/types';
 import { EmptyState } from '../../components/EmptyState';
 import { Button } from '../../components/ui/Button';
+import { Dialog } from '../../components/ui/Dialog';
+import { Input, Label } from '../../components/ui/Field';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { useToast } from '../../components/ui/Toast';
 import { useApp } from '../../lib/app';
-import { todayISO } from '../../lib/dates';
+import { addMonths, todayISO } from '../../lib/dates';
 import { readLS, writeLS } from '../../lib/storage';
 import { useApi } from '../../lib/useApi';
 import { AccountsTable } from './AccountsTable';
@@ -32,6 +34,10 @@ export function Dashboard() {
   const { currency, version, accounts, meta, slots, theme, setCreateAccountOpen, openAddOperation } = useApp();
   const toast = useToast();
   const [period, setPeriodState] = useState<Period>(initialPeriod);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshOpen, setRefreshOpen] = useState(false);
+  const [refreshStart, setRefreshStart] = useState(() => addMonths(todayISO(), -1));
+  const [refreshEnd, setRefreshEnd] = useState(() => todayISO());
   const setPeriod = (p: Period) => {
     setPeriodState(p);
     if (p.kind === 'preset') writeLS('invest.period', p.preset);
@@ -61,6 +67,33 @@ export function Dashboard() {
     [currency, range.start, range.end, version],
     { onError },
   );
+
+  const openRefresh = () => {
+    setRefreshStart(addMonths(today, -1));
+    setRefreshEnd(today);
+    setRefreshOpen(true);
+  };
+
+  const forceRefresh = async () => {
+    if (refreshStart > refreshEnd) {
+      toast.error('Начало периода не может быть позже конца');
+      return;
+    }
+    setRefreshing(true);
+    try {
+      const result = await api.refreshMarketData(refreshStart, refreshEnd);
+      summaryQ.reload();
+      returnsQ.reload();
+      pricesQ.reload();
+      historyQ.reload();
+      toast.success(`Market-data обновлён: ${result.items.length} источников`);
+      setRefreshOpen(false);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   // Asset colours: own namespace, so they never take an account colour.
   const positionKeys = summaryQ.data?.positions.map(positionKey).join(',') ?? '';
@@ -107,8 +140,44 @@ export function Dashboard() {
           <h1 className="text-2xl font-semibold tracking-tight">Обзор</h1>
           <p className="mt-1 text-[13px] text-muted">Все суммы пересчитаны в {currency} по официальному курсу ЦБ РФ</p>
         </div>
-        {hasOps && <PeriodPicker period={period} onChange={setPeriod} range={range} today={today} min={firstOp} />}
+        <div className="flex items-center gap-2">
+          <Button size="sm" onClick={openRefresh} title="Заново загрузить market-data за выбранный период">
+            <RefreshCw className="h-3.5 w-3.5" />
+            Обновить market-data
+          </Button>
+          {hasOps && <PeriodPicker period={period} onChange={setPeriod} range={range} today={today} min={firstOp} />}
+        </div>
       </div>
+
+      <Dialog
+        open={refreshOpen}
+        onClose={() => {
+          if (!refreshing) setRefreshOpen(false);
+        }}
+        title="Обновить market-data"
+        description="Заново загрузить курсы валют, криптовалют и бумаг за выбранный период."
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRefreshOpen(false)} disabled={refreshing}>
+              Отмена
+            </Button>
+            <Button loading={refreshing} onClick={forceRefresh}>
+              Обновить данные
+            </Button>
+          </>
+        }
+      >
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <Label htmlFor="market-refresh-start">С даты</Label>
+            <Input id="market-refresh-start" type="date" value={refreshStart} max={refreshEnd} onChange={(e) => setRefreshStart(e.target.value)} />
+          </div>
+          <div>
+            <Label htmlFor="market-refresh-end">По дату</Label>
+            <Input id="market-refresh-end" type="date" value={refreshEnd} min={refreshStart} max={today} onChange={(e) => setRefreshEnd(e.target.value)} />
+          </div>
+        </div>
+      </Dialog>
 
       {!hasOps ? (
         <div className="card shadow-card">

@@ -81,7 +81,7 @@ class CbrRateProvider:
         today: Callable[[], date] = date.today,
     ):
         self._timeout = timeout
-        self._cache = YearSeriesCache(self._fetch_year, store, "cbr", today)
+        self._cache = YearSeriesCache(self._fetch_year, store, "cbr", today, self._fetch_range)
 
     def rate(self, currency: Currency | str, on: date) -> Decimal:
         """RUB for 1 unit of `currency` (any code from CURRENCIES) in effect on `on`."""
@@ -116,12 +116,21 @@ class CbrRateProvider:
             result.extend((d, v) for d, v in zip(dates, values) if start < d <= end)
         return result
 
+    def refresh(self, code: str, year: int) -> int:
+        return len(self._cache.refresh(code, year))
+
+    def refresh_range(self, code: str, start: date, end: date) -> int:
+        return self._cache.refresh_range(code, start, end)
+
     def _check_code(self, code: str) -> None:
         if code not in self.CURRENCIES:
             raise LookupError(f"Нет данных ЦБ для валюты {code}")
 
     def _fetch_year(self, currency: str, year: int) -> dict[date, Decimal]:
-        url = self.URL.format(date(year, 1, 1), date(year, 12, 31), self.CBR_IDS[str(currency)])
+        return self._fetch_range(currency, date(year, 1, 1), date(year, 12, 31))
+
+    def _fetch_range(self, currency: str, start: date, end: date) -> dict[date, Decimal]:
+        url = self.URL.format(start, end, self.CBR_IDS[str(currency)])
         req = urllib.request.Request(url, headers={"User-Agent": "invest-analytics"})
         # cbr.ru sometimes does not answer the TLS handshake: try again a few times.
         for attempt in range(self.ATTEMPTS):

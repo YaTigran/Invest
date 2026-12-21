@@ -6,7 +6,7 @@ import bisect
 import logging
 import threading
 import urllib.error
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Callable
 
@@ -23,10 +23,10 @@ class YearSeriesCache:
     """Loads a series for one (symbol, year) with `fetch` and keeps it in memory
     and in the market data database (`store`, optional).
 
-    - Any year: memory, then the database, then `fetch`.
-      Once a year has been saved locally, it is never downloaded again automatically.
-      This keeps analytics reproducible and avoids repeated requests for a partially
-      completed current year; callers should request a refresh explicitly if needed.
+    - Past years: memory, then the database, then `fetch`. A past year does not change,
+      so it is downloaded only once.
+    - The current year: refreshed at most once per calendar day. This is needed for
+      sources that publish new daily closes every day, including weekends.
     - If `fetch` fails with a network error, the last saved data is used
       (memory or the database). So a short outage of the source does not break the
       app; the values can be one or more days old.
@@ -38,12 +38,15 @@ class YearSeriesCache:
         store: MarketDataStore | None,
         source: str,
         today: Callable[[], date] = date.today,
+        fetch_range: Callable[[str, date, date], Series] | None = None,
     ):
         self._fetch = fetch
+        self._fetch_range = fetch_range
         self._store = store
         self._source = source
         self._today = today
         self._memory: dict[tuple[str, int], tuple[list[date], list[Decimal], date]] = {}
+        self._key_locks: dict[tuple[str, int], threading.Lock] = {}
         self._lock = threading.RLock()
 
     def last_on_or_before(self, symbol: str, on: date) -> Decimal | None:
@@ -52,13 +55,85 @@ class YearSeriesCache:
         i = bisect.bisect_right(dates, on) - 1
         return values[i] if i >= 0 else None
 
-    def year(self, symbol: str, year: int) -> tuple[list[date], list[Decimal]]:
-        today = self._today()
+    def refresh(self, symbol: str, year: int) -> Series:
+        """Force a full reload of one symbol/year and replace the local cache."""
+        key = (symbol, year)
         with self._lock:
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            data = self._fetch(symbol, year)
+            today = self._today()
+            if self._store is not None:
+                self._store.save_year(self._source, symbol, year, data, year < today.year, today)
+            items = sorted(data.items())
+            with self._lock:
+                self._memory[key] = ([d for d, _ in items], [v for _, v in items], today)
+            return data
+
+    def refresh_range(self, symbol: str, start: date, end: date) -> int:
+        """Force-reload the selected date range and merge it into local years."""
+        if end < start:
+            raise ValueError("end must not be before start")
+        total = 0
+        for year in range(start.year, end.year + 1):
+            part_start = max(start, date(year, 1, 1))
+            part_end = min(end, date(year, 12, 31))
+            key = (symbol, year)
+            with self._lock:
+                key_lock = self._key_locks.setdefault(key, threading.Lock())
+            with key_lock:
+                existing = self._from_store(symbol, year) or {}
+                if self._fetch_range is not None:
+                    fresh = self._fetch_range(symbol, part_start, part_end)
+                else:
+                    fresh = {
+                        d: value
+                        for d, value in self._fetch(symbol, year).items()
+                        if part_start <= d <= part_end
+                    }
+                data = {**existing, **fresh}
+                today = self._today()
+                if self._store is not None:
+                    self._store.save_year(self._source, symbol, year, data, year < today.year, today)
+                items = sorted(data.items())
+                with self._lock:
+                    self._memory[key] = ([d for d, _ in items], [v for _, v in items], today)
+                total += len(fresh)
+        return total
+
+    def year(self, symbol: str, year: int) -> tuple[list[date], list[Decimal]]:
+        key = (symbol, year)
+        with self._lock:
+            today = self._today()
             cached = self._memory.get((symbol, year))
-            if cached:
+            if cached and (year < today.year or cached[2] == today):
                 return cached[0], cached[1]
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+
+        # Different symbols/years may fetch concurrently. Only callers for the
+        # same symbol/year wait for each other, preventing duplicate downloads.
+        with key_lock:
+            with self._lock:
+                today = self._today()
+                cached = self._memory.get(key)
+                if cached and (year < today.year or cached[2] == today):
+                    return cached[0], cached[1]
             data = self._from_store(symbol, year)
+            loaded_today = False
+            if self._store is not None:
+                info = self._store.year_info(self._source, symbol, year)
+                loaded_today = info is not None and info[1] == today
+            if data is not None and self._fetch_range is not None and year == today.year and not loaded_today:
+                last = max(data) if data else date(year, 1, 1) - timedelta(days=1)
+                start = max(date(year, 1, 1), last + timedelta(days=1))
+                try:
+                    fresh = self._fetch_range(symbol, start, today) if start <= today else {}
+                except NETWORK_ERRORS as e:
+                    fresh = {}
+                    log.warning("%s %s %s: source is not available (%s), using saved data", self._source, symbol, year, e)
+                data = {**data, **fresh}
+                if self._store is not None:
+                    self._store.save_year(self._source, symbol, year, data, False, today)
             if data is None:
                 try:
                     data = self._fetch(symbol, year)
@@ -72,7 +147,8 @@ class YearSeriesCache:
                         self._store.save_year(self._source, symbol, year, data, year < today.year, today)
             items = sorted(data.items())
             result = ([d for d, _ in items], [v for _, v in items], today)
-            self._memory[(symbol, year)] = result
+            with self._lock:
+                self._memory[key] = result
             return result[0], result[1]
 
     def _from_store(self, symbol: str, year: int) -> Series | None:

@@ -154,6 +154,21 @@ export interface Prices {
   assets: PriceRow[];
 }
 
+export type MarketDataSource = 'cbr' | 'binance' | 'moex';
+
+export interface MarketDataRefreshItem {
+  source: MarketDataSource;
+  symbol: string;
+  points: number;
+}
+
+export interface MarketDataRefresh {
+  start: string;
+  end: string;
+  items: MarketDataRefreshItem[];
+  forced: boolean;
+}
+
 export interface PriceCheck {
   asset: Asset;
   ok: boolean;

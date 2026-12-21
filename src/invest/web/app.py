@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -733,6 +734,71 @@ def create_app(
         if not isinstance(fiat, CbrRateProvider) and not hasattr(fiat, "records"):
             raise HTTPException(501, "Курсы ЦБ недоступны: источник курсов не ЦБ")
         return fiat  # type: ignore[return-value]
+
+    @app.post("/api/marketdata/refresh")
+    def refresh_market_data(
+        source: Literal["cbr", "binance", "moex"] | None = None,
+        symbol: str | None = None,
+        start: date | None = None,
+        end: date | None = None,
+        year: int | None = None,
+    ) -> dict:
+        """Force-reload market data for a selected range.
+
+        Without source/symbol, refreshes all currencies and all non-fiat assets
+        known in the portfolio.
+        """
+        today = date.today()
+        if start is None or end is None:
+            target_year = year or today.year
+            start, end = date(target_year, 1, 1), date(target_year, 12, 31)
+        if end < start or start.year < 1990 or end > today:
+            raise HTTPException(422, "Некорректный диапазон обновления")
+        if (source is None) != (symbol is None):
+            raise HTTPException(422, "source и symbol нужно указывать вместе")
+
+        targets: list[tuple[str, str, object]] = []
+        if source is not None and symbol is not None:
+            code = symbol.strip().upper()
+            if source == "cbr":
+                provider = cbr()
+                if code not in provider.CURRENCIES:
+                    raise HTTPException(422, f"Нет данных ЦБ для валюты: {code}")
+            elif source == "binance":
+                try:
+                    code = normalize_asset(code)
+                except ValueError as e:
+                    raise HTTPException(422, str(e)) from e
+                if is_fiat(code):
+                    raise HTTPException(422, "Для валюты используйте source=cbr")
+                provider = rates.crypto
+            else:
+                if not is_security(code):
+                    raise HTTPException(422, f"Некорректный ISIN: {code}")
+                provider = getattr(rates.securities, "primary", rates.securities)
+            targets.append((source, code, provider))
+        else:
+            targets.extend(("cbr", code, cbr()) for code in cbr().CURRENCIES)
+            assets = {
+                asset
+                for account in storage.load_portfolio().sub_accounts
+                for asset in account.assets()
+                if not is_fiat(asset)
+            }
+            security_provider = getattr(rates.securities, "primary", rates.securities)
+            targets.extend(("moex", asset, security_provider) for asset in sorted(assets) if is_security(asset))
+            targets.extend(("binance", asset, rates.crypto) for asset in sorted(assets) if not is_security(asset))
+
+        def refresh_one(item: tuple[str, str, object]) -> dict:
+            source_name, code, provider = item
+            refresh = getattr(provider, "refresh_range", None)
+            if refresh is None:
+                raise HTTPException(501, f"Принудительное обновление источника {source_name} недоступно")
+            return {"source": source_name, "symbol": code, "points": refresh(code, start, end)}
+
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="market-refresh") as pool:
+            items = list(pool.map(refresh_one, targets))
+        return {"start": start.isoformat(), "end": end.isoformat(), "items": items, "forced": True}
 
     def _rate4(x: Decimal) -> str:
         return format(x.quantize(Decimal("0.0001")), "f")

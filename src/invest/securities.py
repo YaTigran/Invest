@@ -127,11 +127,12 @@ class MoexPriceProvider:
         self._live_ttl = live_ttl
         self._timeout = timeout
         self._today = today
-        self._cache = YearSeriesCache(self._fetch_year, store, "moex", today)
+        self._cache = YearSeriesCache(self._fetch_year, store, "moex", today, self._fetch_range)
         self._infos: dict[str, SecurityInfo | None] = {}
         self._boards: dict[str, dict[str, str]] = {}  # isin -> {secid: primary board}
         self._store = store
         self._live: dict[str, tuple[float, Decimal]] = {}
+        self._info_locks: dict[str, threading.Lock] = {}
         self._lock = threading.RLock()
 
     # --- public ---
@@ -160,6 +161,14 @@ class MoexPriceProvider:
             if not is_security(isin):
                 self._infos[isin] = None
                 return None
+            info_lock = self._info_locks.setdefault(isin, threading.Lock())
+
+        # Metadata for different ISINs can be loaded concurrently; only the
+        # same ISIN is serialized to avoid duplicate requests.
+        with info_lock:
+            with self._lock:
+                if isin in self._infos:
+                    return self._infos[isin]
             saved = self._store.read_doc("moex-info", isin) if self._store is not None else None
             # Data saved by an older version has no reg. number: ask MOEX again.
             fresh = saved is not None and (self._today() - saved[1]).days < self.INFO_MAX_AGE_DAYS
@@ -177,8 +186,15 @@ class MoexPriceProvider:
                     if self._store is not None:
                         doc = {"info": _info_doc(info), "boards": self._boards.get(isin, {})} if info else {"info": None}
                         self._store.save_doc("moex-info", isin, doc, self._today())
-            self._infos[isin] = info
+            with self._lock:
+                self._infos[isin] = info
             return info
+
+    def refresh(self, isin: str, year: int) -> int:
+        return len(self._cache.refresh(str(isin).upper(), year))
+
+    def refresh_range(self, isin: str, start: date, end: date) -> int:
+        return self._cache.refresh_range(str(isin).upper(), start, end)
 
     def _info_from_doc(self, isin: str, doc) -> SecurityInfo | None:
         if not doc.get("info"):
@@ -263,13 +279,16 @@ class MoexPriceProvider:
         raise LookupError(f"Нет цены {info.shortname} ({info.isin}) на {on:%d.%m.%Y} на Московской бирже")
 
     def _fetch_year(self, isin: str, year: int) -> dict[date, Decimal]:
+        return self._fetch_range(isin, date(year, 1, 1), date(year, 12, 31))
+
+    def _fetch_range(self, isin: str, start: date, end: date) -> dict[date, Decimal]:
         info = self._require(isin)
         boards = self._boards.get(isin, {})
         # day -> (rank, row); a lower rank wins. Rank = (SECID order, board rank).
         best: dict[date, tuple[tuple[int, int], dict]] = {}
         for si, secid in enumerate(info.secids):
             primary = boards.get(secid, info.board)
-            for row in self._history(info.market, secid, date(year, 1, 1), date(year, 12, 31)):
+            for row in self._history(info.market, secid, start, end):
                 board = row.get("BOARDID") or ""
                 if board == primary:
                     rank = 0
