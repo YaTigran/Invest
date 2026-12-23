@@ -61,6 +61,7 @@ export function Dashboard() {
     pollMs,
   });
   const pricesQ = useApi(ready && hasCrypto && live ? (s) => api.prices(currency, s) : null, [currency, version], { onError, pollMs: POLL_MS });
+  const operationsQ = useApi(ready ? (s) => api.operations(undefined, s) : null, [version], { onError });
   // History is not polled: it refetches only on period/currency/data change.
   const historyQ = useApi(
     ready && hasOps ? (s) => api.history(currency, range.start, range.end, HISTORY_POINTS, s) : null,
@@ -229,6 +230,7 @@ export function Dashboard() {
             dim={summaryQ.loading && !!summaryQ.data}
             assetSlots={assetSlots}
             dark={theme === 'dark'}
+            operations={operationsQ.data}
           />
         </>
       )}

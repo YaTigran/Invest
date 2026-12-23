@@ -184,6 +184,25 @@ export interface Security {
   kind: SecurityKind;
 }
 
+export interface SecurityDetails {
+  isin: string;
+  available: boolean;
+  maturity_date?: string | null;
+  coupon_date?: string | null;
+  coupon_period?: number | null;
+  coupon_value?: string | null;
+  coupon_percent?: string | null;
+  coupon_type?: string | null;
+  face_value?: string | null;
+  face_unit?: string | null;
+  coupon_formula?: string | null;
+  coupon_formula_auto?: string | null;
+  coupon_formula_manual?: boolean;
+  yield_percent?: string | null;
+  key_rate_percent?: string | null;
+  current_nkd?: string | null;
+}
+
 /** `price`: RUB for 1 piece today (bonds with accrued interest). */
 export interface SecurityCheck {
   isin: string;

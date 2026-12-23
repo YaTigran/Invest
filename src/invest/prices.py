@@ -189,10 +189,11 @@ class MarketRates:
     Securities (ISIN): RUB for 1 piece from `securities` (MOEX).
     """
 
-    def __init__(self, fiat: RateProvider, crypto: CryptoPriceProvider, securities: SecurityPrices | None = None):
+    def __init__(self, fiat: RateProvider, crypto: CryptoPriceProvider, securities: SecurityPrices | None = None, key_rate=None):
         self.fiat = fiat
         self.crypto = crypto
         self.securities = securities
+        self.key_rate = key_rate
 
     def rate(self, currency: Asset, on: date) -> Decimal:
         if is_fiat(currency):

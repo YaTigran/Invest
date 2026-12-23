@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import bisect
+import html
+import re
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -116,12 +118,6 @@ class CbrRateProvider:
             result.extend((d, v) for d, v in zip(dates, values) if start < d <= end)
         return result
 
-    def refresh(self, code: str, year: int) -> int:
-        return len(self._cache.refresh(code, year))
-
-    def refresh_range(self, code: str, start: date, end: date) -> int:
-        return self._cache.refresh_range(code, start, end)
-
     def _check_code(self, code: str) -> None:
         if code not in self.CURRENCIES:
             raise LookupError(f"Нет данных ЦБ для валюты {code}")
@@ -143,6 +139,45 @@ class CbrRateProvider:
                 time.sleep(0.5 * 2**attempt)
         raise AssertionError("unreachable")
 
+
+class CbrKeyRateProvider:
+    """Bank of Russia key rate, cached as a daily time series."""
+
+    URL = "https://www.cbr.ru/hd_base/KeyRate/?UniDbQuery.From={:%d.%m.%Y}&UniDbQuery.To={:%d.%m.%Y}&UniDbQuery.Posted=True"
+
+    def __init__(self, store: MarketDataStore | None = None, timeout: float = 5.0, today: Callable[[], date] = date.today):
+        self._timeout = timeout
+        self._today = today
+        self._cache = YearSeriesCache(self._fetch_year, store, "cbr-key-rate", today, self._fetch_range)
+
+    def rate(self, on: date) -> Decimal:
+        for year in (on.year, on.year - 1):
+            dates, values = self._cache.year("RUB", year)
+            i = bisect.bisect_right(dates, min(on, date(year, 12, 31))) - 1
+            if i >= 0:
+                return values[i]
+        raise LookupError(f"Нет ключевой ставки ЦБ на {on:%d.%m.%Y}")
+
+    def _fetch_year(self, _: str, year: int) -> dict[date, Decimal]:
+        return self._fetch_range("RUB", date(year, 1, 1), date(year, 12, 31))
+
+    def _fetch_range(self, _: str, start: date, end: date) -> dict[date, Decimal]:
+        req = urllib.request.Request(self.URL.format(start, end), headers={"User-Agent": "invest-analytics"})
+        with urllib.request.urlopen(req, timeout=self._timeout) as response:
+            source = html.unescape(response.read().decode("utf-8", errors="replace"))
+        text = re.sub(r"<[^>]+>", " ", source)
+        result: dict[date, Decimal] = {}
+        for raw_date, raw_rate in re.findall(r"(\d{2}\.\d{2}\.\d{4})\s+([0-9]+(?:[,.][0-9]+)?)", text):
+            result[datetime.strptime(raw_date, "%d.%m.%Y").date()] = Decimal(raw_rate.replace(",", "."))
+        if not result:
+            raise LookupError("ЦБ не вернул данные по ключевой ставке")
+        return result
+
+    def refresh(self, code: str, year: int) -> int:
+        return len(self._cache.refresh(code, year))
+
+    def refresh_range(self, code: str, start: date, end: date) -> int:
+        return self._cache.refresh_range(code, start, end)
 
 def parse_cbr_dynamic_xml(data: bytes) -> dict[date, Decimal]:
     """Parse CBR XML_dynamic response into {date: RUB per 1 unit}."""

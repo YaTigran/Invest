@@ -21,7 +21,7 @@ from pydantic import AfterValidator, BaseModel, Field, model_validator
 from invest.accounts import Deposit, Exchange, Expense, Income, SubAccountKind, TaxRefund, Withdrawal
 from invest.costbasis import Position, build_cost_basis
 from invest.dealprices import DealPriceFallback
-from invest.fx import CbrRateProvider, convert
+from invest.fx import CbrKeyRateProvider, CbrRateProvider, convert
 from invest.marketdata import MarketDataStore, import_json_cache
 from invest.money import Currency, Money, is_fiat, is_security, normalize_asset
 from invest.prices import BinancePriceProvider, MarketRates
@@ -54,6 +54,10 @@ class AccountCreate(BaseModel):
 
 class AccountRename(BaseModel):
     name: str
+
+
+class SecurityFormulaIn(BaseModel):
+    formula: str | None = None
 
 
 class _OpBase(BaseModel):
@@ -298,6 +302,7 @@ def create_app(
     storage = storage or Storage(data_dir / "invest.db")
     if rates is None:
         fiat = CbrRateProvider(store=market_store(data_dir))
+        key_rate = CbrKeyRateProvider(store=market_store(data_dir))
         # MOEX over plain HTTP by default: the HTTPS certificate of iss.moex.com is from
         # "Russian Trusted Root CA", which Python does not trust (see MoexPriceProvider).
         # The data is public. INVEST_MOEX_BASE = other ISS address (for example, the https one
@@ -314,6 +319,7 @@ def create_app(
             fiat=fiat,
             crypto=BinancePriceProvider(store=market_store(data_dir)),
             securities=DealPriceFallback(moex, storage.ordered_operations, lambda: storage.revision, fiat),
+            key_rate=key_rate,
         )
     if frontend_dist is None:
         frontend_dist = Path(os.environ.get("INVEST_FRONTEND_DIST", REPO_ROOT / "frontend" / "dist"))
@@ -653,6 +659,66 @@ def create_app(
     @app.get("/api/securities")
     def list_securities() -> list[dict]:
         return [{"isin": sec.isin, "name": sec.name, "kind": sec.kind} for sec in storage.list_securities()]
+
+    @app.get("/api/securities/{isin}/details")
+    def security_details(isin: str) -> dict:
+        """Terms of a security used by the expandable bond row."""
+        code = isin.strip().upper()
+        info_fn = getattr(rates.securities, "info", None)
+        if not is_security(code) or info_fn is None:
+            return {"isin": code, "available": False}
+        try:
+            info = info_fn(code)
+        except (LookupError, URLError, TimeoutError, ConnectionError):
+            info = None
+        if info is None or info.market != "bonds":
+            return {"isin": code, "available": False}
+        accrued_fn = getattr(rates.securities, "current_accrued_rub", None)
+        # DealPriceFallback delegates metadata but not optional market fields.
+        if accrued_fn is None:
+            accrued_fn = getattr(getattr(rates.securities, "primary", None), "current_accrued_rub", None)
+        try:
+            current_nkd = accrued_fn(code) if accrued_fn is not None else None
+        except (LookupError, URLError, TimeoutError, ConnectionError):
+            current_nkd = None
+        key_rate_percent = None
+        key_rate_provider = getattr(rates, "key_rate", None)
+        if key_rate_provider is not None:
+            try:
+                key_rate_percent = str(key_rate_provider.rate(date.today()))
+            except (LookupError, URLError, TimeoutError, ConnectionError):
+                pass
+        stored = next((sec.coupon_formula_fallback for sec in storage.list_securities() if sec.isin == code), None)
+        return {
+            "isin": code,
+            "available": True,
+            "maturity_date": info.maturity_date,
+            "coupon_date": info.coupon_date,
+            "coupon_period": info.coupon_period,
+            "coupon_value": str(info.coupon_value) if info.coupon_value is not None else None,
+            "coupon_percent": str(info.coupon_percent) if info.coupon_percent is not None else None,
+            "coupon_type": info.coupon_type,
+            "face_value": str(info.face_value) if info.face_value is not None else None,
+            "face_unit": info.face_unit,
+            "coupon_formula": stored or info.coupon_formula,
+            "coupon_formula_auto": info.coupon_formula,
+            "coupon_formula_manual": stored is not None,
+            "yield_percent": str(info.yield_percent) if info.yield_percent is not None else None,
+            "key_rate_percent": key_rate_percent,
+            "current_nkd": str(current_nkd) if current_nkd is not None else None,
+        }
+
+    @app.patch("/api/securities/{isin}/formula")
+    def update_security_formula(isin: str, body: SecurityFormulaIn) -> dict:
+        code = isin.strip().upper()
+        if not is_security(code):
+            raise HTTPException(422, "Некорректный ISIN")
+        formula = body.formula.strip() if body.formula and body.formula.strip() else None
+        try:
+            storage.set_security_formula(code, formula)
+        except NotFound as e:
+            raise HTTPException(404, str(e)) from e
+        return {"isin": code, "formula": formula, "manual": formula is not None}
 
     @app.get("/api/securities/check")
     def check_security(isin: str) -> dict:

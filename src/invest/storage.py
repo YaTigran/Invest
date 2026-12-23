@@ -36,7 +36,7 @@ from invest.accounts import (
 from invest.money import Asset, Money, normalize_asset
 from invest.portfolio import Portfolio
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 OPERATIONS_TABLE = """
 CREATE TABLE operations (
@@ -73,7 +73,8 @@ SECURITIES_TABLE = """
 CREATE TABLE IF NOT EXISTS securities (
     isin TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'other'
+    kind TEXT NOT NULL DEFAULT 'other',
+    coupon_formula_fallback TEXT
 );
 """
 
@@ -137,6 +138,7 @@ class SecurityRow:
     isin: str
     name: str
     kind: str
+    coupon_formula_fallback: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +196,14 @@ class Storage:
                 "ALTER TABLE operations ADD COLUMN accrued_amount TEXT;"
                 "ALTER TABLE operations ADD COLUMN accrued_currency TEXT;"
                 "ALTER TABLE operations ADD COLUMN ref_asset TEXT;"
+                "ALTER TABLE securities ADD COLUMN coupon_formula_fallback TEXT;"
+                f"PRAGMA user_version = {SCHEMA_VERSION};"
+                "COMMIT;"
+            )
+        elif version == 5:
+            c.executescript(
+                "BEGIN;"
+                "ALTER TABLE securities ADD COLUMN coupon_formula_fallback TEXT;"
                 f"PRAGMA user_version = {SCHEMA_VERSION};"
                 "COMMIT;"
             )
@@ -379,15 +389,23 @@ class Storage:
         """Add or update names of securities."""
         with self._tx() as c:
             c.executemany(
-                "INSERT INTO securities (isin, name, kind) VALUES (?, ?, ?)"
-                " ON CONFLICT(isin) DO UPDATE SET name = excluded.name, kind = excluded.kind",
-                [(sec.isin, sec.name, sec.kind) for sec in securities],
+                "INSERT INTO securities (isin, name, kind, coupon_formula_fallback) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(isin) DO UPDATE SET name = excluded.name, kind = excluded.kind,"
+                " coupon_formula_fallback = COALESCE(excluded.coupon_formula_fallback, securities.coupon_formula_fallback)",
+                [(sec.isin, sec.name, sec.kind, sec.coupon_formula_fallback) for sec in securities],
             )
 
     @_locked
     def list_securities(self) -> list[SecurityRow]:
-        rows = self._conn.execute("SELECT isin, name, kind FROM securities ORDER BY name")
-        return [SecurityRow(r["isin"], r["name"], r["kind"]) for r in rows]
+        rows = self._conn.execute("SELECT isin, name, kind, coupon_formula_fallback FROM securities ORDER BY name")
+        return [SecurityRow(r["isin"], r["name"], r["kind"], r["coupon_formula_fallback"]) for r in rows]
+
+    @_locked
+    def set_security_formula(self, isin: str, formula: str | None) -> None:
+        with self._tx() as c:
+            cur = c.execute("UPDATE securities SET coupon_formula_fallback = ? WHERE isin = ?", (formula, isin))
+            if cur.rowcount == 0:
+                raise NotFound(f"Бумага {isin!r} не найдена")
 
     @_locked
     def add_operation(self, account_id: str, op: Operation) -> list[OperationRow]:

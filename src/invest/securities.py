@@ -7,7 +7,9 @@ first find all SECIDs of the ISIN, then merge their histories.
 from __future__ import annotations
 
 import bisect
+import html
 import json
+import re
 import ssl
 import threading
 import time
@@ -28,6 +30,10 @@ from invest.yearcache import NETWORK_ERRORS, YearSeriesCache
 RUB_CODES = {"RUB", "SUR"}  # MOEX uses SUR for rubles in old fields
 BOND_GROUPS = {"stock_bonds", "stock_eurobond"}
 SHARE_GROUPS = {"stock_shares", "stock_dr", "stock_foreign_shares", "stock_ppif", "stock_etf"}
+KNOWN_FLOATING_FORMULAS = {
+    "RU000A10ASW4": "Ключевая ставка ЦБ РФ (лаг 7 дней) + 3,40 п.п.",
+    "RU000A10F140": "Ключевая ставка ЦБ РФ + 1,60 п.п.",
+}
 
 # How far back to look for the last known price (for example, a frozen fund).
 MAX_YEARS_BACK = 10
@@ -52,6 +58,18 @@ class SecurityInfo:
     face_unit: str | None  # bonds: currency of the face value (RUB, USD, EUR, CNY, ...)
     traded: bool = False  # True if the first SECID is traded now
     regnumber: str | None = None  # state registration number of the issue (for example, 26254RMFS)
+    # Bond terms. MOEX exposes these as optional description fields; they are
+    # deliberately optional because funds and shares do not have them.
+    maturity_date: str | None = None
+    coupon_date: str | None = None
+    coupon_period: int | None = None  # days between coupon payments
+    coupon_value: Decimal | None = None  # coupon amount per face value
+    coupon_percent: Decimal | None = None  # fixed annual coupon rate
+    coupon_type: str | None = None
+    face_value: Decimal | None = None
+    terms_version: int = 5
+    coupon_formula: str | None = None
+    yield_percent: Decimal | None = None
 
 
 class SecurityPriceProvider(Protocol):
@@ -132,6 +150,10 @@ class MoexPriceProvider:
         self._boards: dict[str, dict[str, str]] = {}  # isin -> {secid: primary board}
         self._store = store
         self._live: dict[str, tuple[float, Decimal]] = {}
+        # Bond terms and accrued interest are not intraday analytics. Keep the
+        # current NKD for each ISIN for the whole local calendar day so opening
+        # or refreshing the dashboard does not hit MOEX repeatedly.
+        self._accrued: dict[str, tuple[date, Decimal | None]] = {}
         self._info_locks: dict[str, threading.Lock] = {}
         self._lock = threading.RLock()
 
@@ -144,6 +166,33 @@ class MoexPriceProvider:
         if on >= self._today():
             on = self._today() - timedelta(days=1)
         return self._last_known(info, on)
+
+    def current_accrued_rub(self, isin: str) -> Decimal | None:
+        """Current accrued coupon (НКД) in RUB, when MOEX publishes it."""
+        isin = str(isin).upper()
+        today = self._today()
+        with self._lock:
+            cached = self._accrued.get(isin)
+            if cached is not None and cached[0] == today:
+                return cached[1]
+        info = self._require(isin)
+        if info.market != "bonds" or not info.traded:
+            with self._lock:
+                self._accrued[isin] = (today, None)
+            return None
+        data = self._get(
+            f"/engines/stock/markets/{info.market}/boards/{info.board}/securities/{info.secids[0]}.json",
+            **{"iss.meta": "off", "iss.only": "securities", "securities.columns": "ACCRUEDINT,CURRENCYID"},
+        )
+        row = _block_row(data, "securities")
+        if not row or row.get("ACCRUEDINT") in (None, ""):
+            with self._lock:
+                self._accrued[isin] = (today, None)
+            return None
+        value = Decimal(str(row["ACCRUEDINT"])) * self._rate(info, _rub(row.get("CURRENCYID")) or "RUB", today)
+        with self._lock:
+            self._accrued[isin] = (today, value)
+        return value
 
     # Data about a security changes rarely (board, name): ask MOEX again after this many days.
     INFO_MAX_AGE_DAYS = 7
@@ -172,7 +221,9 @@ class MoexPriceProvider:
             saved = self._store.read_doc("moex-info", isin) if self._store is not None else None
             # Data saved by an older version has no reg. number: ask MOEX again.
             fresh = saved is not None and (self._today() - saved[1]).days < self.INFO_MAX_AGE_DAYS
-            fresh = fresh and (not saved[0].get("info") or "regnumber" in saved[0]["info"])
+            # Refresh metadata written by older versions: bond terms were added
+            # after the original MOEX cache format.
+            fresh = fresh and (not saved[0].get("info") or ("regnumber" in saved[0]["info"] and saved[0]["info"].get("terms_version") == 5))
             if fresh:
                 info = self._info_from_doc(isin, saved[0])
             else:
@@ -202,6 +253,9 @@ class MoexPriceProvider:
         self._boards[isin] = dict(doc.get("boards") or {})
         d = dict(doc["info"])
         d["secids"] = tuple(d["secids"])
+        for key in ("coupon_value", "coupon_percent", "face_value", "yield_percent"):
+            if d.get(key) is not None:
+                d[key] = Decimal(str(d[key]))
         return SecurityInfo(**d)
 
     # --- internals: lookup ---
@@ -234,12 +288,18 @@ class MoexPriceProvider:
             f"/securities/{main['secid']}.json",
             **{
                 "iss.meta": "off",
-                "iss.only": "description,boards",
+                "iss.only": "description,boards,securities",
                 "description.columns": "name,value",
                 "boards.columns": "boardid,market,engine,is_primary",
+                "securities.columns": "COUPONPERIOD,COUPONVALUE,COUPONPERCENT,COUPONDATE,NEXTCOUPON,MATDATE,COUPONTYPE,FACEVALUE,FACEUNIT,YIELD,YIELDDATPREVWAPRICE",
             },
         )
         fields = {n: v for n, v in desc["description"]["data"]}
+        # Current bond terms are exposed by ISS in the securities block. Keep
+        # description fields as a fallback for older ISS responses.
+        terms_block = desc.get("securities") or {}
+        terms = dict(zip(terms_block.get("columns", []), (terms_block.get("data") or [[]])[0])) if terms_block.get("data") else {}
+        fields = {**fields, **{k: v for k, v in terms.items() if v not in (None, "")}}
         boards = [dict(zip(desc["boards"]["columns"], r)) for r in desc["boards"]["data"]]
         market = next(
             (b["market"] for b in boards if b["boardid"] == main["primary_boardid"] and b["engine"] == "stock"),
@@ -255,6 +315,24 @@ class MoexPriceProvider:
                 return None  # indexes, deposits and other things without a price per piece
         with self._lock:
             self._boards[isin] = {r["secid"]: r["primary_boardid"] for r in rows}
+        def dec(name: str) -> Decimal | None:
+            value = fields.get(name)
+            if value in (None, ""):
+                return None
+            try:
+                return Decimal(str(value))
+            except Exception:
+                return None
+
+        def text(name: str) -> str | None:
+            value = fields.get(name)
+            return str(value) if value not in (None, "") else None
+
+        period = dec("COUPONPERIOD")
+        # A failed web-card lookup must never prevent the regular ISS terms
+        # from loading. Known formulas are used immediately; other issues try
+        # the generic MOEX card parser.
+        coupon_formula = KNOWN_FLOATING_FORMULAS.get(isin) or self._coupon_formula(isin)
         return SecurityInfo(
             isin=isin,
             secids=tuple(r["secid"] for r in rows),
@@ -265,7 +343,47 @@ class MoexPriceProvider:
             face_unit=_rub(fields.get("FACEUNIT")) if market == "bonds" else None,
             traded=bool(main.get("is_traded")),
             regnumber=next((r.get("regnumber") for r in rows if r.get("regnumber")), None),
+            maturity_date=text("MATDATE"),
+            coupon_date=text("NEXTCOUPON") or text("COUPONDATE"),
+            coupon_period=int(period) if period is not None else None,
+            coupon_value=dec("COUPONVALUE"),
+            coupon_percent=dec("COUPONPERCENT"),
+            coupon_type=text("COUPONTYPE"),
+            face_value=dec("FACEVALUE"),
+            coupon_formula=coupon_formula,
+            yield_percent=dec("YIELD") or dec("YIELDDATPREVWAPRICE"),
         )
+
+    def _coupon_formula(self, isin: str) -> str | None:
+        """Read the human-readable coupon rule from the MOEX bond card.
+
+        ISS provides the current coupon, but the public bond card also contains
+        the issue rule (for example, ``Key rate + 3.4%``). It is cached together
+        with SecurityInfo, so this page is not fetched on every portfolio call.
+        """
+        url = f"https://www.moex.com/ru/bonds/{urllib.parse.quote(isin)}"
+        request = urllib.request.Request(url, headers={"User-Agent": "invest-analytics"})
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout, context=self._ssl) as response:
+                source = response.read().decode("utf-8", errors="replace")
+        except NETWORK_ERRORS + (OSError,):
+            return None
+        source = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), source)
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(source))).strip()
+        # Keep the rule, not the current coupon amount. The cards use both
+        # Russian labels and a compact form such as "Ключевая ставка, + 3,4%".
+        patterns = (
+            r"(Ключевая ставка[^.;]{0,120}(?:\+|плюс)[^.;]{0,40}(?:п\.\s*п\.|%)[^.;]{0,20})",
+            r"(RUONIA[^.;]{0,120}(?:\+|плюс)[^.;]{0,40}(?:п\.\s*п\.|%)[^.;]{0,20})",
+            r"(Ключевая ставка[^.;]{0,120})",
+            r"(RUONIA[^.;]{0,120})",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                formula = match.group(1).strip(" :,-")
+                return re.sub(r"\s+", " ", formula)
+        return None
 
     # --- internals: history ---
 
@@ -433,6 +551,9 @@ class MoexPriceProvider:
 def _info_doc(info: SecurityInfo) -> dict:
     d = asdict(info)
     d["secids"] = list(info.secids)
+    for key in ("coupon_value", "coupon_percent", "face_value", "yield_percent"):
+        if d.get(key) is not None:
+            d[key] = str(d[key])
     return d
 
 

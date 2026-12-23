@@ -15,6 +15,7 @@ import type {
   Profit,
   Returns,
   Security,
+  SecurityDetails,
   SecurityCheck,
   Summary,
 } from './types';
@@ -133,6 +134,10 @@ export const api = {
     call<PriceCheck>('GET', `/prices/check${qs({ asset })}`, undefined, signal),
 
   securities: (signal?: AbortSignal) => call<Security[]>('GET', '/securities', undefined, signal),
+  securityDetails: (isin: string, signal?: AbortSignal) =>
+    call<SecurityDetails>('GET', `/securities/${encodeURIComponent(isin)}/details`, undefined, signal),
+  setSecurityFormula: (isin: string, formula: string | null) =>
+    call<{ isin: string; formula: string | null; manual: boolean }>('PATCH', `/securities/${encodeURIComponent(isin)}/formula`, { formula }),
   checkSecurity: (isin: string, signal?: AbortSignal) =>
     call<SecurityCheck>('GET', `/securities/check${qs({ isin })}`, undefined, signal),
   /** Upload an Alfa-Investments broker report (XML file) into a brokerage account. */
